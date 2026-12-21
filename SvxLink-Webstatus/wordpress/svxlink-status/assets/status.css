@@ -1,0 +1,193 @@
+/*! Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+/* SvxLink Relais-Status (DF2TH) - im Stil des Displays am Relais */
+.svxlink-status {
+  --db0-bg: #101418;
+  --db0-panel: #20262e;
+  --db0-head: #181e25;
+  --db0-txt: #ebeef1;
+  --db0-dim: #8c96a0;
+  --db0-green: #22a05a;
+  --db0-red: #d63c3c;
+  --db0-amber: #e0a800;
+  --db0-blue: #286ec8;
+  --db0-orange: #e67814;
+  background: var(--db0-bg);
+  color: var(--db0-txt);
+  border-radius: 14px;
+  padding: 0 0 12px;
+  max-width: 820px;
+  margin: 0 auto 1.5em;
+  font-family: "DejaVu Sans", Verdana, Arial, sans-serif;
+  line-height: 1.25;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.svxlink-status *, .svxlink-status *::before, .svxlink-status *::after { box-sizing: border-box; }
+.svxlink-status .svxstatus-loading { padding: 24px; color: var(--db0-dim); text-align: center; }
+
+.svxlink-status .svxstatus-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  background: var(--db0-head); padding: 10px 18px; margin-bottom: 12px;
+}
+.svxlink-status .svxstatus-head-left { display: flex; align-items: center; gap: 16px; min-width: 0; }
+.svxlink-status .svxstatus-call { font-size: 2.1em; font-weight: bold; letter-spacing: .02em; }
+.svxlink-status .svxstatus-head-info { min-width: 0; }
+.svxlink-status .svxstatus-qrg { font-size: .95em; }
+.svxlink-status .svxstatus-loc { font-size: .85em; color: var(--db0-dim); }
+.svxlink-status .svxstatus-clock { font-size: 1.7em; font-weight: bold; font-variant-numeric: tabular-nums; }
+
+.svxlink-status .svxstatus-alert {
+  margin: 0 12px 12px; padding: 10px 14px; border-radius: 10px;
+  background: var(--db0-red); font-weight: bold; text-align: center;
+}
+
+.svxlink-status .svxstatus-tiles {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; padding: 0 12px; margin-bottom: 12px;
+}
+.svxlink-status .svxstatus-tile {
+  background: var(--db0-panel); border-radius: 14px; padding: 10px 14px; color: var(--db0-dim);
+  text-align: center; min-width: 0;
+}
+.svxlink-status .svxstatus-tile.svxstatus-on { color: var(--db0-txt); }
+.svxlink-status .svxstatus-tile.svxstatus-green { background: var(--db0-green); }
+.svxlink-status .svxstatus-tile.svxstatus-red { background: var(--db0-red); }
+.svxlink-status .svxstatus-tile.svxstatus-amber { background: var(--db0-amber); }
+.svxlink-status .svxstatus-tile-title { font-weight: bold; font-size: .95em; text-align: left; }
+.svxlink-status .svxstatus-tile-state { font-size: 2.2em; font-weight: bold; color: #bec4cc; }
+.svxlink-status .svxstatus-on .svxstatus-tile-state { color: var(--db0-txt); }
+.svxlink-status .svxstatus-tile-sub { font-size: .85em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.svxlink-status .svxstatus-panel { background: var(--db0-panel); border-radius: 14px; margin: 0 12px 12px; }
+.svxlink-status .svxstatus-refl { display: flex; gap: 12px; padding: 12px; align-items: stretch; }
+.svxlink-status .svxstatus-refl-left { flex: 1 1 55%; min-width: 0; }
+.svxlink-status .svxstatus-refl-right { flex: 1 1 45%; min-width: 0; border-radius: 12px; padding: 8px 14px; }
+.svxlink-status .svxstatus-refl-right.svxstatus-talking { background: var(--db0-blue); }
+.svxlink-status .svxstatus-conn { font-weight: bold; display: flex; align-items: center; gap: 8px; }
+.svxlink-status .svxstatus-conn.svxstatus-off { color: var(--db0-red); }
+.svxlink-status .svxstatus-dot { width: 14px; height: 14px; border-radius: 50%; background: var(--db0-green); flex: none; }
+.svxlink-status .svxstatus-off .svxstatus-dot { background: var(--db0-red); }
+.svxlink-status .svxstatus-tg { font-size: 2em; font-weight: bold; margin-top: 10px; overflow-wrap: anywhere; }
+.svxlink-status .svxstatus-small { font-size: .9em; }
+.svxlink-status .svxstatus-big { font-size: 1.8em; font-weight: bold; overflow-wrap: anywhere; }
+.svxlink-status .svxstatus-dim { color: var(--db0-dim); }
+
+.svxlink-status .svxstatus-mowas { padding: 10px 16px; font-size: 1em; color: var(--db0-txt); }
+.svxlink-status .svxstatus-mowas-new { background: var(--db0-orange); font-weight: bold; }
+.svxlink-status .svxstatus-foot { text-align: center; font-size: .8em; color: var(--db0-dim); padding: 0 12px; }
+
+@media (max-width: 600px) {
+  .svxlink-status .svxstatus-head { align-items: flex-start; padding: 10px 14px; }
+  .svxlink-status .svxstatus-head-left { flex-direction: column; align-items: flex-start; gap: 2px; }
+  .svxlink-status .svxstatus-call { font-size: 1.6em; }
+  .svxlink-status .svxstatus-qrg { font-size: .8em; }
+  .svxlink-status .svxstatus-loc { font-size: .75em; }
+  .svxlink-status .svxstatus-clock { font-size: 1.3em; }
+  .svxlink-status .svxstatus-tiles { grid-template-columns: 1fr; }
+  .svxlink-status .svxstatus-tile { display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; }
+  .svxlink-status .svxstatus-tile-state { font-size: 1.5em; }
+  .svxlink-status .svxstatus-tile-sub { flex: 1 1 auto; text-align: right; }
+  .svxlink-status .svxstatus-refl { flex-direction: column; }
+  .svxlink-status .svxstatus-tg { font-size: 1.5em; }
+}
+
+/* ---------- App fuers Handy (/relais-app/) */
+.svxstatus-applink { max-width: 820px; margin: -1em auto 1.5em; text-align: right; font-size: .9em; }
+body.svxstatus-app-body {
+  margin: 0; min-height: 100vh; background: #101418; -webkit-text-size-adjust: 100%;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  font-size: 16px;
+}
+.svxlink-status.svxstatus-app { border-radius: 0; margin: 0 auto; min-height: 100vh; padding-bottom: 72px; }
+@media (min-width: 860px) {
+  .svxlink-status.svxstatus-app { border-radius: 14px; margin: 20px auto; min-height: 0; padding-bottom: 12px; }
+}
+.svxstatus-install {
+  position: fixed; left: 12px; right: 12px; bottom: calc(12px + env(safe-area-inset-bottom));
+  max-width: 600px; margin: 0 auto; display: flex; align-items: center; gap: 10px;
+  background: #286ec8; color: #fff; border-radius: 12px; padding: 10px 12px;
+  font-family: "DejaVu Sans", Verdana, Arial, sans-serif; font-size: .95em; box-shadow: 0 4px 16px rgba(0,0,0,.4);
+}
+.svxstatus-install[hidden] { display: none; }
+.svxstatus-install-txt { flex: 1 1 auto; }
+.svxstatus-install button { font: inherit; border: 0; border-radius: 8px; cursor: pointer; }
+.svxstatus-install-ok { background: #fff; color: #286ec8; font-weight: bold; padding: 8px 12px; }
+.svxstatus-install-ok[hidden] { display: none; }
+.svxstatus-install-x { background: transparent; color: #fff; font-size: 1.5em; line-height: 1; padding: 0 4px; }
+
+/* ---------- Bedienung (nach Anmeldung) */
+.svxstatus-ctl {
+  max-width: 820px; margin: -.7em auto 1.5em; padding: 12px; box-sizing: border-box;
+  background: #101418; color: #ebeef1; border-radius: 14px;
+  font-family: "DejaVu Sans", Verdana, Arial, sans-serif; line-height: 1.25;
+}
+.svxstatus-ctl * { box-sizing: border-box; }
+.svxstatus-ctl button { font: inherit; color: inherit; cursor: pointer; border-radius: 10px; min-height: 44px; }
+.svxstatus-ctl button:disabled { opacity: .5; cursor: default; }
+.svxstatus-ctl button:focus-visible, .svxstatus-ctl input:focus-visible { outline: 3px solid #7fb2f5; outline-offset: 2px; }
+.svxstatus-ctl .svxstatus-ctl-open { display: block; width: 100%; background: #343e4a; border: 1px solid #5c6876; padding: 8px; }
+.svxstatus-ctl-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.svxstatus-ctl .svxstatus-ctl-x { background: transparent; border: 1px solid #5c6876; padding: 6px 14px; }
+.svxstatus-ctl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+.svxstatus-ctl .svxstatus-ctl-btn { background: #343e4a; border: 2px solid #5c6876; padding: 10px 6px; text-align: center; }
+.svxstatus-ctl-l { display: block; font-weight: bold; font-size: 1.1em; }
+.svxstatus-ctl-s { display: block; font-size: .8em; }
+.svxstatus-ctl .svxstatus-ctl-act { background: #286ec8; }
+.svxstatus-ctl .svxstatus-ctl-warn { background: #8a6000; border-color: #e0a800; }
+.svxstatus-ctl .svxstatus-ctl-danger { border-color: #d63c3c; }
+.svxstatus-ctl .svxstatus-ctl-go { background: #1b8048; }
+.svxstatus-ctl-msg { min-height: 1.3em; margin: 10px 2px 0; }
+.svxstatus-ctl-bad { color: #ff9d9d; }
+.svxstatus-ctl-login { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+.svxstatus-ctl-login label { flex: 1 1 220px; font-size: .9em; }
+.svxstatus-ctl-login input {
+  display: block; width: 100%; margin-top: 4px; min-height: 44px; padding: 8px 10px; font-size: 16px;
+  background: #20262e; color: #ebeef1; border: 1px solid #5c6876; border-radius: 10px;
+}
+.svxstatus-ctl .svxstatus-ctl-ok { background: #286ec8; border: 0; padding: 8px 18px; font-weight: bold; }
+.svxlink-status .svxstatus-tile.svxstatus-dark { background: #962d2d; }
+.svxlink-status .svxstatus-dark .svxstatus-tile-state { font-size: 1.35em; line-height: 2; }
+/* App: Bedienung direkt unter der Anzeige statt unterhalb des Bildschirms */
+body.svxstatus-has-ctl .svxlink-status.svxstatus-app { min-height: 0; padding-bottom: 12px; margin-bottom: 0; }
+body.svxstatus-has-ctl .svxstatus-ctl { margin: 0 auto 84px; }
+
+/* ---------- Textansage */
+.svxstatus-ctl-say { margin-top: 12px; border-top: 1px solid #343e4a; padding-top: 4px; }
+.svxstatus-ctl-say summary { cursor: pointer; font-weight: bold; padding: 12px 2px; }
+.svxstatus-ctl-say label { display: block; font-size: .9em; margin: 0 0 10px; }
+.svxstatus-ctl-say textarea, .svxstatus-ctl-say input {
+  display: block; width: 100%; margin-top: 4px; min-height: 44px; padding: 8px 10px;
+  font: inherit; font-size: 16px; color-scheme: dark;
+  background: #20262e; color: #ebeef1; border: 1px solid #5c6876; border-radius: 10px;
+}
+.svxstatus-ctl-say textarea { resize: vertical; }
+.svxstatus-ctl-say textarea:focus-visible { outline: 3px solid #7fb2f5; outline-offset: 2px; }
+.svxstatus-ctl-say form > .svxstatus-ctl-s { margin: -6px 2px 10px; text-align: right; }
+.svxstatus-ctl-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0 12px; align-items: end; }
+.svxstatus-ctl-item { display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  margin-top: 10px; padding: 10px; background: #20262e; border-radius: 10px; overflow-wrap: anywhere; }
+.svxstatus-ctl .svxstatus-ctl-item button { flex: none; white-space: nowrap; }
+.svxstatus-ctl-say .svxstatus-ctl-check { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 1em; cursor: pointer; }
+.svxstatus-ctl-say .svxstatus-ctl-check input { flex: none; width: 24px; height: 24px; min-height: 0; margin: 0; accent-color: #2a6fc9; }
+.svxstatus-ctl-say label[hidden] { display: none; }
+
+/* S-Meter unter den Kacheln (ab 1.4.0): bis S9 weiss, darueber rot */
+.svxlink-status .svxstatus-smeter { display: flex; align-items: center; gap: 14px; padding: 6px 14px 4px; }
+.svxlink-status .svxstatus-sm-val { flex: 0 0 7.5em; font-weight: bold; font-size: 1.1em; text-align: center; white-space: nowrap; }
+.svxlink-status .svxstatus-smeter-old .svxstatus-sm-val { color: var(--db0-dim, #8c96a0); font-size: .95em; }
+.svxlink-status .svxstatus-sm-scale { flex: 1 1 auto; position: relative; }
+.svxlink-status .svxstatus-sm-bar { position: relative; height: 12px; background: #303842; }
+.svxlink-status .svxstatus-sm-zone { position: absolute; top: 0; bottom: 0; right: 0; background: #46262a; }
+.svxlink-status .svxstatus-sm-white { position: absolute; top: 0; bottom: 0; left: 0; background: var(--db0-txt); }
+.svxlink-status .svxstatus-sm-red { position: absolute; top: 0; bottom: 0; background: var(--db0-red); }
+.svxlink-status .svxstatus-smeter-old .svxstatus-sm-white { background: #78808a; }
+.svxlink-status .svxstatus-smeter-old .svxstatus-sm-red { background: #823c3c; }
+.svxlink-status .svxstatus-sm-ticks { position: relative; height: 1.3em; font-size: .7em; color: var(--db0-dim, #8c96a0); }
+.svxlink-status .svxstatus-sm-ticks span { position: absolute; top: 2px; transform: translateX(-50%); }
+.svxlink-status .svxstatus-sm-ticks span:last-child { transform: translateX(-100%); }
+.svxlink-status .svxstatus-sm-ticks .svxstatus-sm-over { color: #e17878; }
+@media (max-width: 600px) {
+  .svxlink-status .svxstatus-smeter { flex-direction: column; align-items: stretch; gap: 4px; }
+  .svxlink-status .svxstatus-sm-val { flex: none; text-align: left; }
+  .svxlink-status .svxstatus-sm-ticks .svxstatus-sm-minor { display: none; }
+}
