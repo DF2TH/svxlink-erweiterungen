@@ -1,0 +1,5 @@
+Sprechgruppen-Ansagen tg_0.wav, tg_26.wav, tg_49.wav
+
+Diese Aufnahmen stammen von der NordWestLink-Community, insbesondere Chris, DF5KX, und Nils, DO6NP.
+Sie sind nicht Teil meiner Arbeit und fallen nicht unter die GPL dieses Pakets;
+die Rechte liegen bei ihren Urhebern. Vielen Dank!

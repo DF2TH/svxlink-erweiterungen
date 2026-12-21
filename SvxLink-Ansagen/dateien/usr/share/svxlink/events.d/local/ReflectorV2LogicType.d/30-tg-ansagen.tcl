@@ -14,6 +14,10 @@
 #
 # Anderer Ordner: in der Reflektor-Logik  TG_SOUND_DIR=<Ordnername>
 #
+# Verfahren und Ansagedateien stammen aus NordWestLink.tcl der
+# NordWestLink-Community, insbesondere Chris, DF5KX, und Nils, DO6NP.
+# Hier nur auf SvxLink 26.05 uebertragen. Danke!
+#
 ###############################################################################
 
 namespace eval ${::logic_name} {

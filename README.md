@@ -47,12 +47,20 @@ mit der Stimme „Thorsten“ (`install-piper.sh` in den betreffenden Paketen).
   in Forks oder Issues hochladen.
 - Wetterdaten: Deutscher Wetterdienst (DWD), bereitgestellt über [Bright Sky](https://brightsky.dev).
 
+## Dank
+
+Die Sprechgruppen-Ansagen im Paket **SvxLink-Ansagen** (`tg_*.wav`) und das Verfahren dazu
+aus `NordWestLink.tcl` stammen von der **NordWestLink-Community**, insbesondere von
+Chris, DF5KX, und Nils, DO6NP. Diese Teile fallen nicht unter meine Lizenz; die Rechte
+liegen bei ihren Urhebern. Vielen Dank!
+
 ## Lizenz
 
 Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 
 Freie Software unter der **GNU General Public License, Version 2 oder später**
 (GPL-2.0-or-later), siehe [LICENSE](LICENSE). Ohne jede Gewährleistung.
+Ausgenommen sind die oben unter „Dank“ genannten Teile.
 
 Fragen, Fehler und Verbesserungen gerne als Issue oder Pull Request.
 
