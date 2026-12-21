@@ -1,6 +1,6 @@
 ###############################################################################
 #
-# Lader fuer SvxLink-Erweiterungen (Hillen-EDV)
+# Lader fuer SvxLink-Erweiterungen (DF2TH)
 #
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later

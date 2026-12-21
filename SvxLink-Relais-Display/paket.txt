@@ -1,2 +1,2 @@
-SvxLink-Relais-Display 1.2 - Hillen-EDV
+SvxLink-Relais-Display 1.2 - DF2TH
 Statusseite fuer ein Display am Raspberry Pi (Relais, Sender, Signalstaerke, Reflektor, MoWaS).

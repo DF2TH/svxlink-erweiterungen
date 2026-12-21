@@ -1,6 +1,6 @@
 ###############################################################################
 #
-# MoWaS-Warnmeldungen aussenden (Hillen-EDV, 1.0)
+# MoWaS-Warnmeldungen aussenden (DF2TH, 1.0)
 #
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later

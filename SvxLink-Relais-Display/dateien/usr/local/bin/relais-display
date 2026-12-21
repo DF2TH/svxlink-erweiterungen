@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # Relais-Display: Statusseite fuer ein Display am Raspberry Pi (SvxLink)
-# Hillen-EDV, Version 1.2
+# DF2TH, Version 1.2
 #
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later

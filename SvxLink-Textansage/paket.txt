@@ -1,2 +1,2 @@
-SvxLink-Textansage 1.2 - Hillen-EDV
+SvxLink-Textansage 1.2 - DF2TH
 Textdateien als Sprachansage ueber das Relais senden (Piper), auf Wunsch mit Wetter zur Stundenkennung.

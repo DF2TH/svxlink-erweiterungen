@@ -3,7 +3,7 @@
 # MoWaS: JSON-Meldung auswerten, Ansage erzeugen, fuer SvxLink umwandeln und
 # die Aussendung per DTMF-PTY ausloesen.
 #
-# Hillen-EDV, Version 1.2
+# DF2TH, Version 1.2
 #
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later

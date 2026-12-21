@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Hillen-EDV: Piper-Sprachausgabe mit der Stimme Thorsten (medium) nach /opt/piper
+# DF2TH: Piper-Sprachausgabe mit der Stimme Thorsten (medium) nach /opt/piper
 #
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later

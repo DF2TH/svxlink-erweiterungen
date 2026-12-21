@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# Relais-Ansage (Hillen-EDV): Textdateien als Sprachansage ueber das Relais senden
+# Relais-Ansage (DF2TH): Textdateien als Sprachansage ueber das Relais senden
 #
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later

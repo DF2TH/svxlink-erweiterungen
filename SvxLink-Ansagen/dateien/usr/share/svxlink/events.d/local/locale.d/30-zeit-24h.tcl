@@ -1,6 +1,6 @@
 ###############################################################################
 #
-# Zeitansage im 24-Stunden-Format auf Deutsch (Hillen-EDV, 1.0)
+# Zeitansage im 24-Stunden-Format auf Deutsch (DF2TH, 1.0)
 #
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later

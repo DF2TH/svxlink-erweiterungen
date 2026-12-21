@@ -1,6 +1,6 @@
 ###############################################################################
 #
-# Morsekennung nur mit dem Rufzeichen, ohne "/R" (Hillen-EDV, 1.0)
+# Morsekennung nur mit dem Rufzeichen, ohne "/R" (DF2TH, 1.0)
 #
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later

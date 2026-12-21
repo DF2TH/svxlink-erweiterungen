@@ -1,6 +1,6 @@
 ###############################################################################
 #
-# Statusablage: Sender, Rauschsperre und Signalstaerke melden (Hillen-EDV, 1.1)
+# Statusablage: Sender, Rauschsperre und Signalstaerke melden (DF2TH, 1.1)
 #
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later

@@ -1,2 +1,2 @@
-SvxLink-Wetteransage 1.0 - Hillen-EDV
+SvxLink-Wetteransage 1.0 - DF2TH
 Temperatur und Bewoelkung jede Stunde mit der langen Kennung (DWD ueber Bright Sky, Piper).

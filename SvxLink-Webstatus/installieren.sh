@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Installation einer SvxLink-Erweiterung (Hillen-EDV)
+# Installation einer SvxLink-Erweiterung (DF2TH)
 #
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later
@@ -22,7 +22,7 @@ SRC="$DIR/dateien"
 STAMP=$(date +%Y%m%d-%H%M%S)
 SVXUSER=${SVXUSER:-svxlink}
 ROOT=${ROOT:-}            # nur fuer Tests: anderes Wurzelverzeichnis
-LADER_MARKE="Lader fuer SvxLink-Erweiterungen (Hillen-EDV)"
+LADER_MARKE="Lader fuer SvxLink-Erweiterungen (DF2TH)"
 HINWEISE=()
 GEAENDERT=0
 
