@@ -5,9 +5,14 @@
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Nach der Idee des Moduls von F8ASB: schaltet 4 Relais an GPIO-Ausgaengen
-# des Raspberry Pi. Geschaltet wird mit "pinctrl" (Raspberry Pi OS ab
-# Bookworm), nicht mehr mit dem WiringPi-Befehl "gpio".
+# Grundlage ist das Modul "Module-Remote-Relay" von Juan, F8ASB:
+#   https://github.com/F8ASB/Module-Remote-Relay
+# Fuer SvxLink 26.05 neu geschrieben und erweitert (PIN-Schutz, Impulse,
+# Status). Danke an F8ASB!
+#
+# Schaltet 4 Relais an GPIO-Ausgaengen des Raspberry Pi. Geschaltet wird mit
+# "pinctrl" (Raspberry Pi OS ab Bookworm), nicht mehr mit dem WiringPi-Befehl
+# "gpio".
 #
 # GPIOs, Schaltpegel und Impulsdauer stehen in ModuleRemoteRelay.conf:
 #   RELAY_GPIOS=20,21,22,23   BCM-Nummern von K1..K4

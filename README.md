@@ -54,6 +54,11 @@ aus `NordWestLink.tcl` stammen von der **NordWestLink-Community**, insbesondere 
 Chris, DF5KX, und Nils, DO6NP. Diese Teile fallen nicht unter meine Lizenz; die Rechte
 liegen bei ihren Urhebern. Vielen Dank!
 
+Das Paket **SvxLink-Fernschaltung** beruht auf dem Modul
+[Module-Remote-Relay](https://github.com/F8ASB/Module-Remote-Relay) von Juan, F8ASB,
+und wurde für SvxLink 26.05 neu geschrieben und erweitert. Idee und Aufbau des
+ursprünglichen Moduls stammen von F8ASB. Merci !
+
 ## Lizenz
 
 Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>

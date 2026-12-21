@@ -5,6 +5,9 @@
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
+# Grundlage: "Module-Remote-Relay" von Juan, F8ASB
+#   https://github.com/F8ASB/Module-Remote-Relay
+#
 # Aktivieren/Deaktivieren, Hilfe, Timeout und "unbekannter Befehl" kommen
 # aus Module.tcl. Gesprochen wird RemoteRelay/name.wav.
 #
