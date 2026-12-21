@@ -8,6 +8,10 @@
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
+# Grundlage: Dateien und Einstellungen des DARC e.V., Referat Notfunk
+# (MoWaS-Anbindung fuer SvxLink). Hier ueberarbeitet und erweitert.
+# Die Rechte an den urspruenglichen Teilen liegen beim DARC e.V. Danke!
+#
 # Die Ansage wird mit Piper (Stimme Thorsten) aus dem vollen
 # Meldungstext der CAP-XML erzeugt. Reihenfolge:
 #   1. XML laden -> mowas-text -> Piper

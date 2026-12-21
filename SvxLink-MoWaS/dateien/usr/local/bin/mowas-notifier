@@ -6,6 +6,10 @@
 # MoWaS: Eingangsverzeichnis ueberwachen und jede fertig hochgeladene
 # JSON-Datei an json-processor uebergeben.
 #
+# Grundlage: Dateien und Einstellungen des DARC e.V., Referat Notfunk
+# (MoWaS-Anbindung fuer SvxLink). Hier ueberarbeitet und erweitert.
+# Die Rechte an den urspruenglichen Teilen liegen beim DARC e.V. Danke!
+#
 # close_write / moved_to: erst reagieren, wenn der FTP-Upload abgeschlossen ist
 #
 

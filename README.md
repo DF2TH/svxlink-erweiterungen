@@ -59,6 +59,10 @@ Das Paket **SvxLink-Fernschaltung** beruht auf dem Modul
 und wurde für SvxLink 26.05 neu geschrieben und erweitert. Idee und Aufbau des
 ursprünglichen Moduls stammen von F8ASB. Merci !
 
+Das Paket **SvxLink-MoWaS** beruht auf Dateien und Einstellungen des **DARC e.V.,
+Referat Notfunk**, und wurde überarbeitet und erweitert. Die Rechte an den
+ursprünglichen Teilen liegen beim DARC e.V. Danke an das Notfunkreferat!
+
 ## Lizenz
 
 Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
