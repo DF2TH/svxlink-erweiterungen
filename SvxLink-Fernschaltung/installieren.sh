@@ -2,7 +2,7 @@
 #
 # Installation einer SvxLink-Erweiterung (Hillen-EDV)
 #
-# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Aufruf im entpackten Paketordner:   sudo bash installieren.sh

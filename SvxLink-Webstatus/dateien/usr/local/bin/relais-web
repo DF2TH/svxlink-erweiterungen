@@ -3,7 +3,7 @@
 # Relais-Web: schickt den Relais-Status an die Webseite (WordPress-Plugin
 # "SvxLink Relais-Status"). Hillen-EDV, Version 1.3
 #
-# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Liest dieselbe Statusablage wie relais-display (/dev/shm/svxstatus) und

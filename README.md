@@ -49,7 +49,7 @@ mit der Stimme „Thorsten“ (`install-piper.sh` in den betreffenden Paketen).
 
 ## Lizenz
 
-Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 
 Freie Software unter der **GNU General Public License, Version 2 oder später**
 (GPL-2.0-or-later), siehe [LICENSE](LICENSE). Ohne jede Gewährleistung.

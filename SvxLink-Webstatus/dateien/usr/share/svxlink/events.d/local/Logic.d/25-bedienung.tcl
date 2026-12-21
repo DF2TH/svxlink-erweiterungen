@@ -2,7 +2,7 @@
 #
 # Bedienung ueber Display und Webseite: Sender, DTMF-Sperre (Hillen-EDV, 1.0)
 #
-# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 ###############################################################################

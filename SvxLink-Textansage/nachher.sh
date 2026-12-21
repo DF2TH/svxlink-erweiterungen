@@ -1,4 +1,4 @@
-# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 # Pruefungen nach der Installation: Textansage (wird von installieren.sh geladen)

@@ -2,7 +2,7 @@
 #
 # Sprechgruppen mit Namen ansagen (Hillen-EDV, 1.0)
 #
-# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # SvxLink 26.05 sucht fuer eine TG-Ansage nur Core/talk_group-<tg>.wav und

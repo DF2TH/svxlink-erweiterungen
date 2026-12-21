@@ -2,7 +2,7 @@
 #
 # RemoteRelay module fuer SvxLink 26.05 - Hillen-EDV, Version 1.0
 #
-# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Nach der Idee des Moduls von F8ASB: schaltet 4 Relais an GPIO-Ausgaengen

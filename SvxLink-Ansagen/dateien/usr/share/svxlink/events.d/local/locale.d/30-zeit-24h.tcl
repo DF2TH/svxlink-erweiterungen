@@ -2,7 +2,7 @@
 #
 # Zeitansage im 24-Stunden-Format auf Deutsch (Hillen-EDV, 1.0)
 #
-# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
 # Ersetzt playTime aus events.d/locale.tcl. Diese Datei wird ueber
