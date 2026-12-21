@@ -1,0 +1,22 @@
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+[Unit]
+Description=Relais-Display (Statusseite fuer SvxLink)
+After=svxlink.service
+
+[Service]
+User=svxlink
+SupplementaryGroups=video tty input
+# Konsole tty1 in den Grafikmodus schalten (keine Kernelmeldungen im Bild)
+AmbientCapabilities=CAP_SYS_TTY_CONFIG
+# tty1 gehoert ohne Login-Prompt root allein; "+" = als root ausfuehren
+ExecStartPre=+/bin/chgrp tty /dev/tty1
+ExecStartPre=+/bin/chmod g+w /dev/tty1
+ExecStart=/usr/bin/python3 /usr/local/bin/relais-display
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

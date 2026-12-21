@@ -1,0 +1,33 @@
+#!/bin/bash
+#
+# Sprechgruppen-Ansage mit Piper erzeugen (Hillen-EDV, 1.0)
+#
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+#   sudo tg-ansage <Reflektor-Logik> <TG> "<Name>"
+#   sudo tg-ansage NordWestLink 26 "Nordwest"
+#   sudo tg-ansage NordWestLink 0 "lokale Sprechgruppe"     (fuer LOCAL_TG)
+#
+# Legt sounds/de_DE/<Logik>/tg_<TG>.wav an (16 kHz, mono, 16 bit).
+# Braucht Piper unter /opt/piper (install-piper.sh aus dem Paket MoWaS) und sox.
+#
+set -e
+PIPER=/opt/piper/piper
+VOICE=${VOICE:-/opt/piper/voices/de_DE-thorsten-medium.onnx}
+LANGDIR=${LANGDIR:-/usr/share/svxlink/sounds/de_DE}
+
+[[ $# -eq 3 && $2 =~ ^[0-9]+$ && $1 =~ ^[A-Za-z0-9_-]+$ ]] || {
+  sed -n '5,8p' "$0" | sed 's/^# *//'; exit 1; }
+[[ -x $PIPER && -s $VOICE ]] || { echo "Piper fehlt ($PIPER) - erst install-piper.sh ausfuehren"; exit 1; }
+command -v sox >/dev/null || { echo "sox fehlt: sudo apt install sox"; exit 1; }
+
+ZIEL="$LANGDIR/$1/tg_$2.wav"
+TMP=$(mktemp --suffix=.wav)
+trap 'rm -f "$TMP"' EXIT
+printf '%s\n' "$3" | "$PIPER" --model "$VOICE" --length_scale 1.05 --output_file "$TMP" 2>/dev/null
+mkdir -p "$(dirname "$ZIEL")"
+[[ -e $ZIEL ]] && cp -a "$ZIEL" "$ZIEL.vor-$(date +%Y%m%d-%H%M%S)"
+sox "$TMP" -r 16000 -c 1 -b 16 "$ZIEL" gain -n -3 highpass 100
+chmod 644 "$ZIEL"
+echo "angelegt: $ZIEL ($(soxi -d "$ZIEL"))"

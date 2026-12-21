@@ -1,0 +1,6 @@
+# Skripte und Konfiguration immer mit Unix-Zeilenenden (sonst laufen sie auf dem Pi nicht)
+* text=auto eol=lf
+*.wav binary
+*.png binary
+*.pdf binary
+*.zip binary

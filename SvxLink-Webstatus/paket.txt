@@ -1,0 +1,2 @@
+SvxLink-Webstatus 1.3 - Hillen-EDV
+Live-Status des Relais auf einer WordPress-Seite (Plugin + Sender auf dem Pi), mit Signalstaerke.

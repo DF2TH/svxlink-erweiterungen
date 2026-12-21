@@ -1,0 +1,2 @@
+SvxLink-Textansage 1.2 - Hillen-EDV
+Textdateien als Sprachansage ueber das Relais senden (Piper), auf Wunsch mit Wetter zur Stundenkennung.

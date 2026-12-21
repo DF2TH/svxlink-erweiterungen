@@ -1,0 +1,2 @@
+SvxLink-Relais-Display 1.2 - Hillen-EDV
+Statusseite fuer ein Display am Raspberry Pi (Relais, Sender, Signalstaerke, Reflektor, MoWaS).

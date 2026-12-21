@@ -1,0 +1,1236 @@
+#!/usr/bin/env python3
+#
+# Relais-Display: Statusseite fuer ein Display am Raspberry Pi (SvxLink)
+# Hillen-EDV, Version 1.2
+#
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Liest die Statusablage /dev/shm/svxstatus (geschrieben von SvxLink ueber
+# events.d/local/*.tcl und vom MoWaS json-processor) und zeichnet die Seite
+# direkt in den Framebuffer /dev/fb0. Kein Desktop und kein Webserver noetig.
+#
+# Benoetigt: python3-pil python3-numpy fonts-dejavu-core
+#
+# Einstellungen: /etc/svxlink/relais-display.conf (Rufzeichen, QRG, Standort,
+# Sprechgruppen-Namen ...). Die Fernschaltung (GPIOs, Schaltpegel, Modulnummer)
+# wird aus /etc/svxlink/svxlink.d/ModuleRemoteRelay.conf gelesen - die PIN nie.
+#
+# Aufruf:
+#   relais-display                          Dauerbetrieb auf /dev/fb0
+#   relais-display --png bild.png           eine Seite als PNG (Test/Vorschau)
+#   relais-display --status-dir DIR ...     andere Statusablage benutzen
+#
+
+import argparse
+import os
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+from PIL import Image, ImageDraw, ImageFont
+
+# ---------------------------------------------------------------- Einstellungen
+# Vorgaben - werden von /etc/svxlink/relais-display.conf ueberschrieben
+CONF = "/etc/svxlink/relais-display.conf"
+RR_CONF = "/etc/svxlink/svxlink.d/ModuleRemoteRelay.conf"
+CALLSIGN = "RELAIS"
+QRG_TEXT = ""
+LOCATION = ""
+RX_TEXT = ""               # Eingabe-QRG, steht bei Empfang in der Kachel
+REFLECTOR = "Reflektor"
+TG_NAMES = {}
+
+# S-Meter: Signalstaerke (SIGLEV aus SvxLink) an den Marken S0, S1 ... S9,
+# S9+5, S9+10, S9+20, S9+40, S9+60 dB - 15 aufsteigende Werte. Vorlaeufig
+# gleichmaessig verteilt; mit dem S-Meter des Empfaengers abgleichen.
+SMETER = True
+SMETER_KAL = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 96, 102, 110, 116, 120]
+STATUS_DIR = "/dev/shm/svxstatus"
+FB_DEV = "/dev/fb0"
+ROTATE = 0                 # 0, 90, 180 oder 270, falls das Display gedreht ist
+MOWAS_HIGHLIGHT_MIN = 60   # so lange wird eine MoWaS-Aussendung hervorgehoben
+POLL_S = 0.2               # wie oft die Statusablage gelesen wird
+
+# Hintergrundbeleuchtung in Prozent (nur wenn /sys/class/backlight/* da ist)
+BRIGHT_ACTIVE = 100        # bei Betrieb (Relais auf, jemand spricht, MoWaS)
+BRIGHT_IDLE = 25           # in Ruhe; 0 = Beleuchtung aus
+IDLE_AFTER_S = 120         # so lange nach der letzten Aktivitaet wird gedimmt
+
+# Fernschaltung (ModuleRemoteRelay): Namen und GPIO (BCM) der Relais
+SHOW_RELAYS = None         # None = automatisch (wenn ModuleRemoteRelay.conf da ist)
+RELAY_NAMES = ["Relais 1", "Relais 2", "Relais 3", "Relais 4"]
+RELAY_GPIO = [20, 21, 22, 23]
+RELAY_ACTIVE_LOW = False
+RELAY_MODULE_ID = "7"
+RELAY_POLL_S = 1.0         # wie oft die GPIO-Pins abgefragt werden
+PULSE_SHOW_S = 10          # so lange bleibt ein Kurzimpuls gelb sichtbar
+
+# Touch-Bedienung (BUTTONS=1 in relais-display.conf). Die Knoepfe fuer die
+# Sprechgruppen rufen Makros aus [Macros] in svxlink.conf auf, der Sender-Knopf
+# benutzt die Offline-Schaltung von SvxLink (COMMAND_PTY). "DTMF" sperrt
+# DTMF-Eingaben ueber den Empfaenger (events.d/local/Logic.d/25-bedienung.tcl).
+# Die Webseite (relais-web) schaltet ueber dieselben Funktionen.
+BUTTONS = False
+TOUCH = False
+TG_BUTTONS = []                           # (Beschriftung, Sprechgruppe, DTMF-Folge)
+LOGIC = "RepeaterLogic"
+DTMF_PTY = "/dev/shm/svxDtmfCtrl"         # = DTMF_CTRL_PTY der Relais-Logik
+COMMAND_PTY = "/dev/shm/svxRepeaterCtrl"  # = COMMAND_PTY der Relais-Logik
+# Merkt "Sender aus" und "DTMF gesperrt" ueber einen Neustart hinweg (wird von SvxLink mitgelesen)
+ONLINE_CONF = "/etc/svxlink/svxlink.d/Sender.conf"
+CONFIRM_S = 15             # Rueckfrage schliesst nach dieser Zeit von selbst
+PENDING_S = 8              # so lange wird auf die Bestaetigung gewartet
+
+
+def _read_kv(path):
+    out = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line[0] in "#;[" or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                out[k.strip().upper()] = v.strip().strip('"').strip("'")
+    except OSError:
+        return None
+    return out
+
+
+def load_settings(conf=CONF, rr_conf=RR_CONF):
+    """Einstellungen aus den Konfigurationsdateien uebernehmen."""
+    global CALLSIGN, QRG_TEXT, LOCATION, RX_TEXT, REFLECTOR, TG_NAMES, ROTATE
+    global BRIGHT_ACTIVE, BRIGHT_IDLE, IDLE_AFTER_S, MOWAS_HIGHLIGHT_MIN
+    global BUTTONS, TOUCH, TG_BUTTONS, LOGIC, DTMF_PTY, COMMAND_PTY, SMETER, SMETER_KAL
+    global SHOW_RELAYS, RELAY_NAMES, RELAY_GPIO, RELAY_ACTIVE_LOW, RELAY_MODULE_ID
+    c = _read_kv(conf) or {}
+
+    def num(key, default):
+        try:
+            return int(c.get(key, default))
+        except ValueError:
+            print("%s: %s ist keine Zahl" % (conf, key), flush=True)
+            return default
+    CALLSIGN = c.get("CALLSIGN", CALLSIGN)
+    QRG_TEXT = c.get("QRG", QRG_TEXT)
+    LOCATION = c.get("LOCATION", LOCATION)
+    RX_TEXT = c.get("RX_QRG", RX_TEXT)
+    REFLECTOR = c.get("REFLECTOR", REFLECTOR)
+    if c.get("TG_NAMES"):
+        names = {}
+        for part in c["TG_NAMES"].split(","):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                try:
+                    names[int(k)] = v.strip()
+                except ValueError:
+                    pass
+        TG_NAMES = names
+    ROTATE = num("ROTATE", ROTATE)
+    BRIGHT_ACTIVE = num("BRIGHT_ACTIVE", BRIGHT_ACTIVE)
+    BRIGHT_IDLE = num("BRIGHT_IDLE", BRIGHT_IDLE)
+    IDLE_AFTER_S = num("IDLE_AFTER_S", IDLE_AFTER_S)
+    MOWAS_HIGHLIGHT_MIN = num("MOWAS_HIGHLIGHT_MIN", MOWAS_HIGHLIGHT_MIN)
+    if c.get("RELAY_NAMES"):
+        n = [x.strip() for x in c["RELAY_NAMES"].split(",")]
+        if len(n) == 4:
+            RELAY_NAMES = n
+    BUTTONS = TOUCH = c.get("BUTTONS", "0").lower() in ("1", "ja", "yes")
+    SMETER = c.get("SMETER", "1").lower() in ("1", "ja", "yes")
+    try:
+        kal = [float(x) for x in c.get("SMETER_KAL", "").replace(";", ",").split(",") if x.strip()]
+    except ValueError:
+        kal = []
+    if kal and (len(kal) != 15 or any(b <= a for a, b in zip(kal, kal[1:]))):
+        print("%s: SMETER_KAL braucht 15 aufsteigende Werte (S0 ... S9+60)" % conf, flush=True)
+    elif kal:
+        SMETER_KAL = kal
+    LOGIC = c.get("LOGIC", LOGIC)
+    DTMF_PTY = c.get("DTMF_PTY", DTMF_PTY)
+    COMMAND_PTY = c.get("COMMAND_PTY", COMMAND_PTY)
+    btn = []
+    for part in c.get("TG_BUTTONS", "").split(","):
+        p = [x.strip() for x in part.split(":")]
+        if p == [""]:
+            continue
+        if len(p) == 3 and p[0] and p[1].isdigit() and re.match(r"[0-9A-D*#]+$", p[2]):
+            btn.append((p[0], int(p[1]), p[2]))
+        else:
+            print("%s: TG_BUTTONS '%s' nicht verstanden (Name:Nummer:DTMF)" % (conf, part),
+                  flush=True)
+    TG_BUTTONS = btn[:4]
+    rr = _read_kv(rr_conf)    # nur GPIOs, Schaltpegel und ID - nie die PIN
+    show = c.get("SHOW_RELAYS", "auto").lower()
+    SHOW_RELAYS = (rr is not None) if show == "auto" else show in ("1", "ja", "yes")
+    if rr:
+        try:
+            g = [int(x) for x in rr.get("RELAY_GPIOS", "").replace(" ", "").split(",") if x]
+            if len(g) == 4:
+                RELAY_GPIO = g
+        except ValueError:
+            pass
+        RELAY_ACTIVE_LOW = rr.get("RELAY_ACTIVE_LOW", "0") == "1"
+        RELAY_MODULE_ID = rr.get("ID", RELAY_MODULE_ID)
+
+
+load_settings()
+
+
+# ---------------------------------------------------------------- Farben
+BG = (16, 20, 24)
+PANEL = (32, 38, 46)
+HEADER = (24, 30, 37)
+TXT = (235, 238, 241)
+DIM = (140, 150, 160)
+GREEN = (34, 160, 90)
+RED = (214, 60, 60)
+AMBER = (224, 168, 0)
+BLUE = (40, 110, 200)
+ORANGE = (230, 120, 20)
+YELLOW = (240, 205, 20)
+BUTTON = (52, 62, 74)
+
+W, H = 800, 480            # Entwurfsgroesse, wird auf das Display skaliert
+
+REASONS_UP = {
+    "CTCSS_CLOSE": "per Subton", "CTCSS_OPEN": "per Subton",
+    "DTMF": "per DTMF", "TONE": "per 1750 Hz",
+    "SQL_CLOSE": "per Tr\u00e4ger", "SQL_OPEN": "per Tr\u00e4ger",
+    "SQL_RPT_REOPEN": "erneut ge\u00f6ffnet", "MODULE": "per Modul",
+    "AUDIO": "durch Reflektor",
+}
+REASONS_DOWN = {"IDLE": "Zeitablauf", "SQL_FLAP_SUP": "St\u00f6rung erkannt"}
+
+
+# ---------------------------------------------------------------- Schriften
+def _font_paths(bold):
+    if bold:
+        return ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "C:/Windows/Fonts/verdanab.ttf"]
+    return ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "C:/Windows/Fonts/verdana.ttf"]
+
+
+_fonts = {}
+
+
+def font(size, bold=False):
+    key = (size, bold)
+    if key not in _fonts:
+        for p in _font_paths(bold):
+            if os.path.exists(p):
+                _fonts[key] = ImageFont.truetype(p, size)
+                break
+        else:
+            _fonts[key] = ImageFont.load_default()
+    return _fonts[key]
+
+
+# ---------------------------------------------------------------- Daten
+def read_status(d):
+    st = {}
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return st
+    for n in names:
+        if n.startswith("."):
+            continue
+        p = os.path.join(d, n)
+        try:
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                st[n] = (fh.read().strip(), os.path.getmtime(p))
+        except OSError:
+            pass
+    return st
+
+
+def val(st, key, default=""):
+    return st.get(key, (default, 0))[0]
+
+
+def since(st, key):
+    return st.get(key, ("", 0))[1]
+
+
+def fmt_age(ts, now):
+    if not ts:
+        return ""
+    s = int(now - ts)
+    if s < 60:
+        return "seit %d s" % s
+    if s < 3600:
+        return "seit %d min" % (s // 60)
+    return "seit " + time.strftime("%H:%M", time.localtime(ts))
+
+
+def tg_text(tg):
+    try:
+        n = int(tg)
+    except ValueError:
+        return "\u2013"
+    if n == 0:
+        return "keine TG"
+    name = TG_NAMES.get(n)
+    return "TG %d \u00b7 %s" % (n, name) if name else "TG %d" % n
+
+
+class SysInfo:
+    def __init__(self):
+        self.t = 0
+        self.svx_ok = True
+        self.text = ""
+
+    def update(self, now, check_service):
+        if now - self.t < 5:
+            return
+        self.t = now
+        parts = []
+        try:
+            with open("/sys/class/thermal/thermal_zone0/temp") as fh:
+                parts.append(("CPU %.1f \u00b0C" % (int(fh.read()) / 1000.0))
+                             .replace(".", ","))
+        except OSError:
+            pass
+        try:
+            with open("/proc/loadavg") as fh:
+                parts.append("Last " + fh.read().split()[0].replace(".", ","))
+        except OSError:
+            pass
+        try:
+            with open("/proc/uptime") as fh:
+                up = int(float(fh.read().split()[0]))
+            d, r = divmod(up, 86400)
+            parts.append("Laufzeit %d T %d h" % (d, r // 3600) if d
+                         else "Laufzeit %d h %d min" % (r // 3600, r % 3600 // 60))
+        except OSError:
+            pass
+        if check_service:
+            try:
+                self.svx_ok = subprocess.run(
+                    ["systemctl", "is-active", "--quiet", "svxlink"],
+                    timeout=3).returncode == 0
+            except Exception:
+                self.svx_ok = True
+        parts.append("SvxLink l\u00e4uft" if self.svx_ok else "SvxLink GESTOPPT")
+        self.text = "   \u00b7   ".join(parts)
+
+
+class Relays:
+    """Liest den Schaltzustand der Relais direkt an den GPIO-Pins (pinctrl).
+
+    So stimmt die Anzeige auch nach einem Neustart von SvxLink oder wenn von
+    Hand geschaltet wurde. Ohne pinctrl (z. B. Vorschau am PC) bleibt der
+    Zustand unbekannt (grau).
+    """
+
+    def __init__(self, use_gpio=True):
+        self.t = 0
+        self.state = {}            # GPIO -> True (ein) / False (aus)
+        self.use = bool(use_gpio and shutil.which("pinctrl"))
+        self.warned = False
+
+    def update(self, now, force=False):
+        if not self.use or (not force and now - self.t < RELAY_POLL_S):
+            return
+        self.t = now
+        try:
+            out = subprocess.run(
+                ["pinctrl", "get", ",".join(str(g) for g in RELAY_GPIO)],
+                capture_output=True, text=True, timeout=2).stdout
+        except Exception as e:
+            if not self.warned:
+                print("pinctrl get fehlgeschlagen: %s" % e, flush=True)
+                self.warned = True
+            return
+        state = {}
+        for line in out.splitlines():
+            m = re.match(r"\s*(\d+):\s*(\w+).*\|\s*(hi|lo)\b", line)
+            if m:
+                state[int(m.group(1))] = (m.group(2) == "op"
+                                          and (m.group(3) == "hi") != RELAY_ACTIVE_LOW)
+        self.state = state
+
+    def get(self, idx, st, now):
+        """'on', 'off', 'pulse' oder '' (unbekannt) fuer Relais idx (0..3)."""
+        last = val(st, "rr_last").split()
+        if (len(last) == 2 and last[1] == "pulse" and last[0] == str(idx + 1)
+                and now - since(st, "rr_last") < PULSE_SHOW_S):
+            return "pulse"
+        gpio = RELAY_GPIO[idx]
+        if gpio in self.state:
+            return "on" if self.state[gpio] else "off"
+        # Ohne pinctrl: letzter bekannter Schaltbefehl aus SvxLink
+        if len(last) == 2 and last[0] == str(idx + 1) and last[1] in ("on", "off"):
+            return last[1]
+        return ""
+
+
+def rr_line(st, now):
+    """Textzeile zur Fernschaltung: (Text, Farbe, fett)."""
+    def num(key):
+        try:
+            return int(val(st, key, "0") or 0)
+        except ValueError:
+            return 0
+    if dtmf_locked(st):
+        txt = "DTMF gesperrt"
+        if since(st, "dtmf_blocked") > since(st, "dtmf_lock"):
+            txt += " \u00b7 Versuch %s Uhr" % time.strftime(
+                "%H:%M", time.localtime(since(st, "dtmf_blocked")))
+        return txt, AMBER, True
+    locked_until = num("rr_locked_until")
+    if locked_until > now:
+        return ("Fernschaltung GESPERRT \u2013 noch %d min"
+                % ((locked_until - now + 59) // 60), RED, True)
+    state = val(st, "rr_state", "off")
+    fails = num("rr_fail")
+    if state == "pin":
+        txt = "Fernschaltung: PIN-Abfrage"
+        if fails:
+            txt += " \u2013 %d Fehlversuch%s" % (fails, "" if fails == 1 else "e")
+        return txt, AMBER, True
+    if state == "ready":
+        return "Fernschaltung: PIN korrekt, Befehle frei", GREEN, True
+    if fails:
+        return ("Fernschaltung: %d falsche PIN-Eingabe%s"
+                % (fails, "" if fails == 1 else "n"), AMBER, False)
+    last = val(st, "rr_last").split()
+    words = {"on": "EIN", "off": "AUS", "pulse": "Impuls"}
+    if len(last) == 2 and last[1] in words:
+        try:
+            name = RELAY_NAMES[int(last[0]) - 1]
+        except (ValueError, IndexError):
+            name = "Relais " + last[0]
+        return ("Zuletzt: %s %s um %s Uhr"
+                % (name, words[last[1]],
+                   time.strftime("%H:%M", time.localtime(since(st, "rr_last")))),
+                DIM, False)
+    return "Fernschaltung bereit (%s#)" % RELAY_MODULE_ID, DIM, False
+
+
+# ---------------------------------------------------------------- Zeichnen
+def text_c(d, box, txt, f, fill):
+    x0, y0, x1, y1 = box
+    l, t, r, b = d.textbbox((0, 0), txt, font=f)
+    d.text((x0 + (x1 - x0 - (r - l)) / 2 - l, y0 + (y1 - y0 - (b - t)) / 2 - t),
+           txt, font=f, fill=fill)
+
+
+def fit(d, txt, size, maxw, bold=False):
+    while size > 10:
+        f = font(size, bold)
+        if d.textlength(txt, font=f) <= maxw:
+            return f
+        size -= 2
+    return font(size, bold)
+
+
+def tile(d, box, title, state, sub, active, color):
+    d.rounded_rectangle(box, radius=14, fill=color if active else PANEL)
+    x0, y0, x1, y1 = box
+    fg = TXT if active else DIM
+    d.text((x0 + 14, y0 + 7), title, font=font(16, True), fill=fg)
+    size = 38 if y1 - y0 >= 90 else 33          # flachere Kacheln mit S-Meter
+    text_c(d, (x0, y0 + 23, x1, y1 - 24), state, fit(d, state, size, x1 - x0 - 20, True),
+           TXT if active else (190, 196, 204))
+    if sub:
+        text_c(d, (x0, y1 - 27, x1, y1 - 5), sub, fit(d, sub, 17, x1 - x0 - 16), fg)
+
+
+# Signalstaerke (SIGLEV, geeicht mit siglevdetcal: Rauschen ~0, stark ~100)
+SMETER_DB = [0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 59, 64, 74, 94, 114]
+S9_DB = 54
+
+
+def smeter(siglev):
+    """SIGLEV -> (dB ueber S0, Anzeige wie 'S7' oder 'S9+10')."""
+    k = SMETER_KAL
+    if siglev <= k[0]:
+        db = 0.0
+    elif siglev >= k[-1]:
+        db = float(SMETER_DB[-1])
+    else:
+        for i in range(1, len(k)):
+            if siglev <= k[i]:
+                f = (siglev - k[i - 1]) / ((k[i] - k[i - 1]) or 1)
+                db = SMETER_DB[i - 1] + f * (SMETER_DB[i] - SMETER_DB[i - 1])
+                break
+    if db < S9_DB - 3:
+        return db, "S%d" % int(db / 6 + 0.5)
+    over = db - S9_DB
+    return db, "S9" if over < 2.5 else "S9+%d" % (5 * int(over / 5 + 0.5))
+
+
+def siglev_info(st, now):
+    """(SIGLEV jetzt oder None, (SIGLEV, Zeit) des letzten Durchgangs oder None).
+
+    Der Wert gilt nur bei offener Rauschsperre und wenn er frisch ist.
+    """
+    cur = last = None
+    if val(st, "sql", "0") == "1":
+        t = since(st, "siglev")
+        if t >= since(st, "sql") - 1 and now - t < 10:
+            try:
+                cur = max(0, min(150, int(val(st, "siglev"))))
+            except ValueError:
+                pass
+    t = since(st, "siglev_last")
+    if t and now - t < 86400:
+        try:
+            last = (max(0, min(150, int(val(st, "siglev_last")))), t)
+        except ValueError:
+            pass
+    return cur, last
+
+
+SM_MARKS = [(6, "S1"), (18, "3"), (30, "5"), (42, "7"), (54, "S9"),
+            (64, "+10"), (74, "+20"), (94, "+40"), (114, "+60")]
+
+
+def draw_smeter(d, box, st, now):
+    """S-Meter-Leiste: Anzeige links, Balken bis S9 weiss, darueber rot."""
+    x0, y0, x1, y1 = box
+    d.rounded_rectangle(box, radius=10, fill=PANEL)
+    sig, last = siglev_info(st, now)
+    if sig is not None:
+        db, txt = smeter(sig)
+        white, red, fg = TXT, RED, TXT
+    elif last:
+        db, txt = smeter(last[0])
+        txt = "zuletzt " + txt
+        white, red, fg = (120, 128, 138), (130, 60, 60), DIM
+    else:
+        db, txt, fg = None, "S-Meter", DIM
+    text_c(d, (x0 + 10, y0, x0 + 136, y1), txt, fit(d, txt, 20, 124, True), fg)
+    bx0, bx1 = x0 + 146, x1 - 16
+    by0, by1 = y0 + 6, y0 + 16
+    xs = lambda v: bx0 + (bx1 - bx0) * v / SMETER_DB[-1]
+    d.rectangle((bx0, by0, xs(S9_DB), by1), fill=(48, 56, 66))
+    d.rectangle((xs(S9_DB), by0, bx1, by1), fill=(70, 38, 42))
+    if db is not None and db > 0:
+        d.rectangle((bx0, by0, xs(min(db, S9_DB)), by1), fill=white)
+        if db > S9_DB:
+            d.rectangle((xs(S9_DB), by0, xs(db), by1), fill=red)
+    f = font(12)
+    for v, lab in SM_MARKS:
+        x = xs(v)
+        c = (225, 120, 120) if v > S9_DB else DIM
+        d.line((x, by1 + 1, x, by1 + 4), fill=c)
+        w = d.textlength(lab, font=f)
+        d.text((min(max(x - w / 2, bx0 - 4), bx1 - w + 4), by1 + 4), lab, font=f, fill=c)
+
+
+# ---------------------------------------------------------------- Bedienung
+BTN_Y0, BTN_Y1 = 280, 338
+
+
+def write_pty(path, text):
+    """Schreibt in eine PTY von SvxLink, ohne je zu blockieren. Wirft OSError."""
+    path = os.path.realpath(path)              # Link in /dev/shm -> /dev/pts/N
+    if not os.path.exists(path):
+        raise OSError("%s fehlt" % path)       # nie eine normale Datei anlegen
+    fd = os.open(path, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        os.write(fd, text.encode("ascii"))
+    finally:
+        os.close(fd)
+
+
+def is_online(st):
+    return val(st, "online", "1") != "0"
+
+
+def dtmf_locked(st):
+    return val(st, "dtmf_lock", "0") == "1"
+
+
+class SwitchError(Exception):
+    """Schalten ging nicht; der Text ist fuer die Anzeige gedacht."""
+
+
+def send_tg(tg):
+    """Sprechgruppe ueber das passende Makro waehlen."""
+    for _, nr, dtmf in TG_BUTTONS:
+        if nr == tg:
+            break
+    else:
+        raise SwitchError("Sprechgruppe %s ist nicht vorgesehen" % tg)
+    try:
+        # Bei gesperrtem DTMF laesst SvxLink nur angekuendigte Folgen durch
+        write_pty(COMMAND_PTY, "EVENT dtmf_erlaubt %s\n" % dtmf)
+        time.sleep(0.3)
+    except OSError as e:
+        print("COMMAND_PTY: %s" % e, flush=True)
+    try:
+        write_pty(DTMF_PTY, dtmf)
+    except OSError as e:
+        print("DTMF-PTY: %s" % e, flush=True)
+        raise SwitchError("SvxLink nicht erreichbar (DTMF_CTRL_PTY)")
+
+
+def remember(tag, value):
+    """Traegt TAG=Wert in Sender.conf ein, der andere Wert bleibt erhalten."""
+    # Die Datei muss vorhanden sein und svxlink gehoeren (siehe Anleitung)
+    with open(ONLINE_CONF, "r+", encoding="ascii") as fh:
+        try:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX)      # Display und Webdienst schreiben
+        except ImportError:
+            pass
+        vals = {}
+        for line in fh:
+            m = re.match(r"(ONLINE|DTMF_RX_LOCK)=([01])\s*$", line)
+            if m:
+                vals[m.group(1)] = m.group(2)
+        vals[tag] = value
+        fh.seek(0)
+        fh.write("[%s]\n" % LOGIC + "".join("%s=%s\n" % kv for kv in sorted(vals.items())))
+        fh.truncate()
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def send_setting(tag, value):
+    """ONLINE oder DTMF_RX_LOCK auf "0"/"1" setzen. True = auch dauerhaft gemerkt."""
+    if tag not in ("ONLINE", "DTMF_RX_LOCK") or value not in ("0", "1"):
+        raise SwitchError("Unbekannte Einstellung")
+    try:
+        write_pty(COMMAND_PTY, "CFG %s %s %s\n" % (LOGIC, tag, value))
+    except OSError as e:
+        print("COMMAND_PTY: %s" % e, flush=True)
+        raise SwitchError("Nicht geschaltet: COMMAND_PTY in svxlink.conf fehlt")
+    try:
+        remember(tag, value)
+        return True
+    except OSError as e:
+        print("%s: %s" % (ONLINE_CONF, e), flush=True)
+        return False
+
+
+class Panel:
+    """Knopfleiste: Sprechgruppe waehlen, DTMF sperren, Sender aus/ein."""
+
+    def __init__(self):
+        self.pending = None        # ("tg", nr, seit) oder ("online"/"dtmf_lock", "0"/"1", seit)
+        self.confirm = None        # None oder (Ziel "0"/"1", seit)
+        self.msg = ("", 0)         # (Text, sichtbar bis)
+
+    def state(self):
+        return (self.pending, self.confirm, self.msg)
+
+    def say(self, text, now, secs=6):
+        self.msg = (text, now + secs)
+        print("Bedienung: " + text, flush=True)
+
+    @staticmethod
+    def buttons():
+        """[(Rechteck, Art, Daten)] - Sprechgruppen, DTMF-Sperre, Sender."""
+        items = [("tg", t) for t in TG_BUTTONS] + [("dtmf", None), ("tx", None)]
+        gap, n = 12, len(items)
+        bw = (W - 30 - (n - 1) * gap) / n
+        return [((15 + i * (bw + gap), BTN_Y0, 15 + i * (bw + gap) + bw, BTN_Y1), k, v)
+                for i, (k, v) in enumerate(items)]
+
+    DIALOG = (90, 110, W - 90, 370)
+    NO = (120, 280, 385, 350)
+    YES = (415, 280, 680, 350)
+
+    @staticmethod
+    def hit(box, x, y, m=0):
+        return box[0] - m <= x <= box[2] + m and box[1] - m <= y <= box[3] + m
+
+    def tick(self, st, now):
+        """Bestaetigung aus der Statusablage abwarten, Zeitablaeufe."""
+        if self.confirm and not 0 <= now - self.confirm[1] < CONFIRM_S:
+            self.confirm = None
+        if self.msg[0] and now >= self.msg[1]:
+            self.msg = ("", 0)
+        if not self.pending:
+            return
+        kind, want, t = self.pending
+        if kind == "tg":
+            if val(st, "tg", "0") == str(want):
+                self.pending = None
+            elif val(st, "sql", "0") == "1":
+                # SvxLink fuehrt Befehle erst nach dem Durchgang aus
+                self.pending = (kind, want, now)
+            elif now - t > PENDING_S:
+                self.pending = None
+                self.say("Sprechgruppe wurde nicht umgeschaltet", now)
+        else:
+            if val(st, kind, "1" if kind == "online" else "0") == want:
+                self.pending = None
+            elif now - t > PENDING_S:
+                self.pending = None
+                self.say("Keine Best\u00e4tigung von SvxLink \u2013 %s pr\u00fcfen!"
+                         % ("Sender" if kind == "online" else "DTMF-Sperre"), now, 15)
+
+    def tap(self, x, y, st, svx_ok, now):
+        if self.confirm:
+            want = self.confirm[0]
+            if self.hit(self.YES, x, y):
+                self.confirm = None
+                self.switch("ONLINE", want, now)
+            elif self.hit(self.NO, x, y) or not self.hit(self.DIALOG, x, y):
+                self.confirm = None
+            return
+        if not svx_ok:
+            return
+        for box, kind, data in self.buttons():
+            if not self.hit(box, x, y, 6):
+                continue
+            if self.pending:
+                return
+            if kind == "tx":
+                self.confirm = ("0" if is_online(st) else "1", now)
+            elif kind == "dtmf":
+                # ohne Rueckfrage: bei einem Stoerer zaehlt Tempo
+                self.switch("DTMF_RX_LOCK", "0" if dtmf_locked(st) else "1", now)
+            elif not is_online(st):
+                self.say("Sender ist aus \u2013 erst wieder einschalten", now)
+            else:
+                self.select_tg(data, now)
+            return
+
+    def select_tg(self, data, now):
+        try:
+            send_tg(data[1])
+        except SwitchError as e:
+            self.say(str(e), now)
+            return
+        print("Bedienung: Sprechgruppe %s" % data[0], flush=True)
+        self.pending = ("tg", data[1], now)
+
+    def switch(self, tag, want, now):
+        try:
+            kept = send_setting(tag, want)
+        except SwitchError as e:
+            self.say(str(e), now, 10)
+            return
+        print("Bedienung: %s=%s" % (tag, want), flush=True)
+        self.pending = ("online" if tag == "ONLINE" else "dtmf_lock", want, now)
+        if not kept:
+            self.say("Geschaltet, gilt aber nur bis zum Neustart (Sender.conf)", now, 12)
+
+    # ---- Zeichnen
+    def draw(self, d, st, svx_ok):
+        online = is_online(st)
+        tg = val(st, "tg", "0")
+        for box, kind, data in self.buttons():
+            outline, sub = None, ""
+            if kind == "tg":
+                active = online and tg == str(data[1])
+                wait = self.pending and self.pending[:2] == ("tg", data[1])
+                label = data[0]
+                name = TG_NAMES.get(data[1], "")
+                sub = "wird geschaltet \u2026" if wait else name if name != label else \
+                    "TG %d" % data[1]
+                fill = BLUE if active else BUTTON
+                fg = TXT if online and svx_ok else DIM
+                if wait:
+                    outline = AMBER
+            elif kind == "dtmf":
+                wait = self.pending and self.pending[0] == "dtmf_lock"
+                locked = dtmf_locked(st)
+                label = "DTMF aus" if locked else "DTMF"
+                sub = "wird geschaltet \u2026" if wait else \
+                    "freigeben" if locked else "\u00fcber Funk sperren"
+                fill = (176, 124, 0) if locked else BUTTON
+                outline = AMBER if wait else None
+                fg = TXT if svx_ok else DIM
+            else:
+                wait = self.pending and self.pending[0] == "online"
+                label = "Sender aus" if online else "Sender ein"
+                sub = "wird geschaltet \u2026" if wait else \
+                    "abschalten" if online else "wieder einschalten"
+                fill = BUTTON if online else GREEN
+                outline = AMBER if wait else RED if online else None
+                fg = TXT if svx_ok else DIM
+            d.rounded_rectangle(box, radius=12, fill=fill,
+                                outline=outline or (92, 104, 118), width=2)
+            x0, y0, x1, y1 = box
+            text_c(d, (x0, y0 + 4, x1, y0 + 36), label,
+                   fit(d, label, 24, x1 - x0 - 16, True), fg)
+            text_c(d, (x0, y0 + 35, x1, y1 - 4), sub, fit(d, sub, 15, x1 - x0 - 12),
+                   (205, 212, 220) if fg == TXT else DIM)
+
+    def draw_dialog(self, img, now):
+        if not self.confirm:
+            return img
+        img = Image.blend(img, Image.new("RGB", img.size, (0, 0, 0)), 0.6)
+        d = ImageDraw.Draw(img)
+        off = self.confirm[0] == "0"
+        x0, y0, x1, y1 = self.DIALOG
+        d.rounded_rectangle(self.DIALOG, radius=16, fill=PANEL,
+                            outline=RED if off else GREEN, width=3)
+        text_c(d, (x0, y0 + 14, x1, y0 + 62),
+               "Sender abschalten?" if off else "Sender einschalten?",
+               font(34, True), TXT)
+        lines = (["Das Relais sendet dann nicht mehr, auch keine",
+                  "Kennung und keine MoWaS-Warnungen. Das gilt auch",
+                  "nach einem Neustart, bis wieder eingeschaltet wird."]
+                 if off else
+                 ["Das Relais darf dann sofort wieder senden.",
+                  "Arbeitet wirklich niemand an Antenne oder Kabel?"])
+        for i, t in enumerate(lines):
+            text_c(d, (x0, y0 + 70 + i * 28, x1, y0 + 98 + i * 28), t,
+                   fit(d, t, 19, x1 - x0 - 30), (205, 212, 220))
+        left = max(0, int(CONFIRM_S - (now - self.confirm[1]) + 0.99))
+        for box, t, col in ((self.NO, "Abbrechen (%d)" % left, BUTTON),
+                            (self.YES, "Abschalten" if off else "Einschalten",
+                             RED if off else GREEN)):
+            d.rounded_rectangle(box, radius=12, fill=col)
+            text_c(d, box, t, font(26, True), TXT)
+        return img
+
+
+def render(st, sysinfo, now, relays=None, panel=None):
+    panel = panel or Panel()
+    img = Image.new("RGB", (W, H), BG)
+    d = ImageDraw.Draw(img)
+
+    # Kopfzeile
+    d.rectangle((0, 0, W, 66), fill=HEADER)
+    lt = time.localtime(now)
+    clk = time.strftime("%H:%M:%S", lt)
+    fclk = font(34, True)
+    clk_x = W - 20 - d.textlength(clk, font=fclk)
+    d.text((clk_x, 6), clk, font=fclk, fill=TXT)
+    dt = time.strftime("%d.%m.%Y", lt)
+    f = font(16)
+    d.text((W - 20 - d.textlength(dt, font=f), 45), dt, font=f, fill=DIM)
+    fcall = fit(d, CALLSIGN, 40, 220, True)
+    d.text((20, 8), CALLSIGN, font=fcall, fill=TXT)
+    info_x = 20 + d.textlength(CALLSIGN, font=fcall) + 18
+    info_w = clk_x - info_x - 14
+    d.text((info_x, 10), QRG_TEXT, font=fit(d, QRG_TEXT, 19, info_w), fill=TXT)
+    d.text((info_x, 37), LOCATION, font=fit(d, LOCATION, 17, info_w), fill=DIM)
+
+    # Kacheln Relais / Sender / Empfang
+    gap, top = 15, 74
+    bot = 156 if SMETER and BUTTONS else 164
+    tw = (W - 4 * gap) / 3
+    boxes = [(gap + i * (tw + gap), top, gap + i * (tw + gap) + tw, bot)
+             for i in range(3)]
+    rpt = val(st, "rpt", "0") == "1"
+    reason = val(st, "rpt_reason")
+    if rpt:
+        sub = REASONS_UP.get(reason, "") + "  " + fmt_age(since(st, "rpt"), now)
+    else:
+        sub = REASONS_DOWN.get(reason, "")
+    tile(d, boxes[0], "RELAIS", "AUF" if rpt else "ZU", sub.strip(), rpt, GREEN)
+    tx = val(st, "tx", "0") == "1"
+    if is_online(st):
+        tile(d, boxes[1], "SENDER", "SENDET" if tx else "bereit",
+             fmt_age(since(st, "tx"), now) if tx else "", tx, RED)
+    else:
+        tile(d, boxes[1], "SENDER", "ABGESCHALTET",
+             fmt_age(since(st, "online"), now), True, (150, 45, 45))
+    sql = val(st, "sql", "0") == "1"
+    sig, last = siglev_info(st, now)
+    if sql:
+        sub = ("Eingabe " + RX_TEXT if RX_TEXT else "")
+    elif last and not SMETER:
+        sub = "zuletzt " + smeter(last[0])[1]
+    else:
+        sub = ""
+    tile(d, boxes[2], "EMPFANG", "SIGNAL" if sql else "frei", sub, sql, AMBER)
+    if SMETER:
+        draw_smeter(d, (gap, bot + 4, W - gap, bot + 33), st, now)
+
+    # Reflektor (ohne Knopfleiste mittig im freien Platz)
+    y = (194 if SMETER else 172) if BUTTONS else 205
+    rh = 80 if SMETER and BUTTONS else 100      # Hoehe, mit S-Meter und Knoepfen flacher
+    k = rh / 100
+    box = (gap, y, W - gap, y + rh)
+    d.rounded_rectangle(box, radius=14, fill=PANEL)
+    refl = val(st, "refl", "0") == "1"
+    d.ellipse((gap + 16, y + 11, gap + 34, y + 29), fill=GREEN if refl else RED)
+    d.text((gap + 44, y + 7), "%s %s" % (REFLECTOR, "verbunden" if refl else "GETRENNT"),
+           font=font(20, True), fill=TXT if refl else RED)
+    rx0, rx1 = 470, W - gap - 12
+    tgt = tg_text(val(st, "tg", "0"))
+    d.text((gap + 16, y + 41 * k), tgt, font=fit(d, tgt, int(38 * min(1, k + .1)), rx0 - gap - 32, True), fill=TXT)
+
+    talker = val(st, "talker").split()
+    if len(talker) == 2:
+        d.rounded_rectangle((rx0, y + 6, rx1, y + rh - 6), radius=12, fill=BLUE)
+        d.text((rx0 + 14, y + 10 * k), "Es spricht (TG %s)" % talker[0],
+               font=font(18), fill=TXT)
+        text_c(d, (rx0, y + 34 * k, rx1, y + rh - 8), talker[1],
+               fit(d, talker[1], int(44 * min(1, k + .1)), rx1 - rx0 - 24, True), TXT)
+    else:
+        last = val(st, "talker_last").split()
+        d.text((rx0 + 14, y + 7), "Zuletzt geh\u00f6rt", font=font(18), fill=DIM)
+        if len(last) == 2:
+            t = time.strftime("%H:%M", time.localtime(since(st, "talker_last")))
+            d.text((rx0 + 14, y + 31 * k), last[1],
+                   font=fit(d, last[1], int(34 * min(1, k + .1)), rx1 - rx0 - 28, True), fill=TXT)
+            d.text((rx0 + 14, y + rh - 26), "TG %s \u00b7 %s Uhr" % (last[0], t),
+                   font=font(18), fill=DIM)
+        else:
+            d.text((rx0 + 14, y + 31 * k), "\u2013", font=font(34, True), fill=DIM)
+
+    # Knopfleiste
+    if BUTTONS:
+        panel.draw(d, st, sysinfo.svx_ok)
+
+    if SHOW_RELAYS:
+        # Fernschaltung: vier Kaestchen (gruen ein, rot aus, gelb Impuls) + Textzeile
+        y0, y1 = 347, 387
+        cy = (y0 + y1) // 2
+        d.rounded_rectangle((gap, y0, W - gap, y1), radius=12, fill=PANEL)
+        colors = {"on": GREEN, "off": RED, "pulse": YELLOW, "": (78, 86, 96)}
+        x = gap + 14
+        for i, name in enumerate(RELAY_NAMES):
+            s = relays.get(i, st, now) if relays else ""
+            d.rounded_rectangle((x, cy - 10, x + 20, cy + 10), radius=4, fill=colors[s],
+                                outline=(200, 205, 210) if s else None)
+            d.text((x + 28, cy), name, font=fit(d, name, 17, 70), fill=TXT if s else DIM,
+                   anchor="lm")
+            x += 104
+        txt, col, bold = rr_line(st, now)
+        d.text((x + 4, cy), txt, font=fit(d, txt, 18, W - gap - 14 - x - 4, bold),
+               fill=col, anchor="lm")
+
+    # MoWaS
+    y0, y1 = 396, 436
+    mts = since(st, "mowas")
+    recent = mts and now - mts < MOWAS_HIGHLIGHT_MIN * 60
+    d.rounded_rectangle((gap, y0, W - gap, y1), radius=12, fill=ORANGE if recent else PANEL)
+    if mts:
+        title = val(st, "mowas_title") if since(st, "mowas_title") >= mts - 120 else ""
+        line = "MoWaS  %s Uhr" % time.strftime("%d.%m. %H:%M", time.localtime(mts))
+        if title:
+            line += "  \u2013  " + title
+    else:
+        line = "MoWaS  keine Aussendung seit dem Start"
+    d.text((gap + 16, (y0 + y1) // 2), line,
+           font=fit(d, line, 22, W - 2 * gap - 32, recent),
+           fill=TXT if recent or mts else DIM, anchor="lm")
+
+    # Fusszeile, bei Bedarf mit Rueckmeldung zur Bedienung
+    if panel.msg[0]:
+        d.rounded_rectangle((gap, 441, W - gap, 475), radius=10, fill=AMBER)
+        text_c(d, (gap, 441, W - gap, 475), panel.msg[0],
+               fit(d, panel.msg[0], 20, W - 60, True), BG)
+    else:
+        text_c(d, (0, 440, W, 476), sysinfo.text, fit(d, sysinfo.text, 16, W - 40), DIM)
+
+    if not sysinfo.svx_ok:
+        d.rounded_rectangle((120, 170, W - 120, 310), radius=16, fill=RED)
+        text_c(d, (120, 170, W - 120, 310), "SvxLink l\u00e4uft nicht",
+               font(44, True), TXT)
+    return panel.draw_dialog(img, now)
+
+
+# ---------------------------------------------------------------- Framebuffer
+class Framebuffer:
+    def __init__(self, dev):
+        name = os.path.basename(dev)
+        sysd = "/sys/class/graphics/" + name
+        with open(sysd + "/virtual_size") as fh:
+            self.w, self.h = (int(x) for x in fh.read().strip().split(","))
+        with open(sysd + "/bits_per_pixel") as fh:
+            self.bpp = int(fh.read())
+        try:
+            with open(sysd + "/stride") as fh:
+                self.stride = int(fh.read())
+        except OSError:
+            self.stride = self.w * self.bpp // 8
+        self.fh = open(dev, "r+b", buffering=0)
+
+    def show(self, img):
+        import numpy as np
+        if ROTATE:
+            img = img.rotate(ROTATE, expand=True)
+        if img.size != (self.w, self.h):
+            img = img.resize((self.w, self.h), Image.LANCZOS)
+        a = np.asarray(img, dtype=np.uint8)
+        if self.bpp == 32:
+            px = np.empty((self.h, self.w, 4), dtype=np.uint8)
+            px[..., 0] = a[..., 2]
+            px[..., 1] = a[..., 1]
+            px[..., 2] = a[..., 0]
+            px[..., 3] = 255
+        elif self.bpp == 16:
+            r = (a[..., 0].astype(np.uint16) >> 3) << 11
+            g = (a[..., 1].astype(np.uint16) >> 2) << 5
+            b = a[..., 2].astype(np.uint16) >> 3
+            px = (r | g | b).astype("<u2")
+        else:
+            raise SystemExit("Framebuffer mit %d bpp wird nicht unterstuetzt" % self.bpp)
+        raw = px.tobytes()
+        row = self.w * self.bpp // 8
+        self.fh.seek(0)
+        if row == self.stride:
+            self.fh.write(raw)
+        else:
+            for y in range(self.h):
+                self.fh.seek(y * self.stride)
+                self.fh.write(raw[y * row:(y + 1) * row])
+
+
+class Touch:
+    """Liest Fingertipps direkt vom Kernel (/dev/input/event*), ohne Zusatzpakete."""
+
+    EVENT = struct.Struct("llHHi")       # struct input_event (32 und 64 Bit)
+    EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+    BTN_TOUCH = 0x14a
+    ABS_X, ABS_Y, MT_SLOT, MT_X, MT_Y, MT_ID = 0x00, 0x01, 0x2f, 0x35, 0x36, 0x39
+
+    def __init__(self):
+        self.fd = None
+        self.next_scan = 0
+        self.warned = False
+        self._reset()
+
+    def _reset(self):
+        self.down = False                # Finger liegt auf
+        self.was_down = False
+        self.slot = 0
+        self.x = self.y = 0              # der Kernel meldet nur Aenderungen
+
+    @staticmethod
+    def _absinfo(fd, axis):
+        import fcntl
+        buf = fcntl.ioctl(fd, 0x80184540 + axis, b"\0" * 24)     # EVIOCGABS
+        return struct.unpack("6i", buf)  # value, min, max, fuzz, flat, res
+
+    def open(self, now):
+        if self.fd is not None or now < self.next_scan:
+            return
+        self.next_scan = now + 10
+        denied = False
+        try:
+            names = sorted(n for n in os.listdir("/dev/input") if n.startswith("event"))
+        except OSError:
+            names = []
+        for n in names:
+            try:
+                fd = os.open("/dev/input/" + n, os.O_RDONLY | os.O_NONBLOCK)
+            except PermissionError:
+                denied = True
+                continue
+            except OSError:
+                continue
+            try:
+                ax, ay = self._absinfo(fd, self.MT_X), self._absinfo(fd, self.MT_Y)
+                if ax[2] > ax[1] and ay[2] > ay[1]:
+                    self.rx, self.ry = (ax[1], ax[2]), (ay[1], ay[2])
+                    self._reset()
+                    self.fd = fd
+                    print("Touch: /dev/input/%s, %dx%d" % (n, ax[2], ay[2]), flush=True)
+                    return
+            except OSError:
+                pass
+            os.close(fd)
+        if not self.warned:
+            self.warned = True
+            print("Touch: kein Zugriff auf /dev/input (Gruppe input fehlt)" if denied
+                  else "Touch: kein Touchscreen gefunden", flush=True)
+
+    def feed(self, data):
+        """Wertet Rohdaten aus, gibt je Antippen einen Punkt (Rohwerte) zurueck."""
+        taps = []
+        size = self.EVENT.size
+        for o in range(0, len(data) - size + 1, size):
+            _, _, typ, code, value = self.EVENT.unpack_from(data, o)
+            if typ == self.EV_ABS:
+                if code == self.MT_SLOT:
+                    self.slot = value
+                elif self.slot == 0 and code in (self.MT_X, self.ABS_X):
+                    self.x = value
+                elif self.slot == 0 and code in (self.MT_Y, self.ABS_Y):
+                    self.y = value
+                elif self.slot == 0 and code == self.MT_ID:
+                    self.down = value >= 0
+            elif typ == self.EV_KEY and code == self.BTN_TOUCH:
+                if not value:
+                    self.down = False
+            elif typ == self.EV_SYN and code == 0:
+                if self.down and not self.was_down:
+                    taps.append((self.x, self.y))
+                self.was_down = self.down
+        return taps
+
+    def to_page(self, x, y):
+        """Rohwerte -> Entwurfskoordinaten (800x480), auch bei gedrehtem Bild."""
+        u = (x - self.rx[0]) / (self.rx[1] - self.rx[0])
+        v = (y - self.ry[0]) / (self.ry[1] - self.ry[0])
+        u, v = {90: (1 - v, u), 180: (1 - u, 1 - v), 270: (v, 1 - u)}.get(ROTATE, (u, v))
+        return u * W, v * H
+
+    def wait(self, timeout, now):
+        """Wartet hoechstens timeout Sekunden, gibt Tipps als (x, y) zurueck."""
+        self.open(now)
+        if self.fd is None:
+            time.sleep(timeout)
+            return []
+        try:
+            if not select.select([self.fd], [], [], timeout)[0]:
+                return []
+            data = os.read(self.fd, self.EVENT.size * 256)
+            return [self.to_page(x, y) for x, y in self.feed(data)]
+        except BlockingIOError:
+            return []
+        except OSError as e:
+            print("Touch getrennt: %s" % e, flush=True)
+            os.close(self.fd)
+            self.fd = None
+            time.sleep(timeout)
+            return []
+
+
+class Backlight:
+    """Dimmt die Hintergrundbeleuchtung, wenn am Relais nichts los ist."""
+
+    def __init__(self, base="/sys/class/backlight"):
+        self.path = None
+        self.max = 255
+        self.cur = None
+        self.dimmed = False
+        self.last_activity = time.time()
+        try:
+            for n in sorted(os.listdir(base)):
+                p = os.path.join(base, n)
+                with open(os.path.join(p, "max_brightness")) as fh:
+                    self.max = int(fh.read())
+                self.path = os.path.join(p, "brightness")
+                break
+        except (OSError, ValueError):
+            self.path = None
+
+    def update(self, st, now):
+        if not self.path:
+            return
+        busy = (val(st, "rpt", "0") == "1" or val(st, "talker") != ""
+                or val(st, "tx", "0") == "1"
+                or val(st, "rr_state", "off") in ("pin", "ready", "locked"))
+        mts = since(st, "mowas")
+        if busy or (mts and now - mts < MOWAS_HIGHLIGHT_MIN * 60):
+            self.last_activity = now
+        self.dimmed = now - self.last_activity >= IDLE_AFTER_S
+        pct = BRIGHT_IDLE if self.dimmed else BRIGHT_ACTIVE
+        level = round(self.max * max(0, min(100, pct)) / 100)
+        if level != self.cur:
+            try:
+                with open(self.path, "w") as fh:
+                    fh.write(str(level))
+                self.cur = level
+            except OSError as e:
+                print("Helligkeit nicht einstellbar (%s): %s" % (self.path, e),
+                      flush=True)
+                self.path = None
+
+
+def hide_console_cursor():
+    try:
+        with open("/dev/tty1", "w") as fh:
+            fh.write("\033[?25l\033[2J")
+    except OSError:
+        pass
+
+
+KDSETMODE, KD_TEXT, KD_GRAPHICS = 0x4B3A, 0, 1
+
+
+def console_mode(graphics):
+    """Schaltet die Textkonsole tty1 in den Grafikmodus: dann schreibt der
+    Kernel keine Meldungen mehr ins Bild. Braucht CAP_SYS_TTY_CONFIG
+    (AmbientCapabilities in relais-display.service)."""
+    try:
+        import fcntl
+        fd = os.open("/dev/tty1", os.O_WRONLY | os.O_NOCTTY)
+        try:
+            fcntl.ioctl(fd, KDSETMODE, KD_GRAPHICS if graphics else KD_TEXT)
+        finally:
+            os.close(fd)
+        return True
+    except (OSError, ImportError) as e:
+        if graphics:
+            print("Konsole nicht abschaltbar (%s), Meldungen koennen kurz "
+                  "durchscheinen" % e, flush=True)
+        return False
+
+
+# ---------------------------------------------------------------- Hauptteil
+def main():
+    ap = argparse.ArgumentParser(description="Relais-Display (SvxLink)")
+    ap.add_argument("--status-dir", default=STATUS_DIR)
+    ap.add_argument("--png", help="nur eine Seite als PNG schreiben")
+    ap.add_argument("--fb", default=FB_DEV)
+    ap.add_argument("--now", type=float, help="Uhrzeit fuer --png (Epoch)")
+    args = ap.parse_args()
+
+    sysinfo = SysInfo()
+    if args.png:
+        now = args.now or time.time()
+        sysinfo.update(now, check_service=False)
+        relays = Relays(use_gpio=False)
+        render(read_status(args.status_dir), sysinfo, now, relays).save(args.png)
+        return
+
+    fb = Framebuffer(args.fb)
+    print("Relais-Display: %s %dx%d, %d bpp" % (args.fb, fb.w, fb.h, fb.bpp),
+          flush=True)
+    hide_console_cursor()
+    if console_mode(True):
+        print("Konsole: Grafikmodus (keine Kernelmeldungen im Bild)", flush=True)
+    # Beim Beenden (systemctl stop) die Textkonsole zurueckgeben
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    try:
+        run(args, fb, sysinfo)
+    finally:
+        console_mode(False)
+
+
+def run(args, fb, sysinfo):
+    bl = Backlight()
+    print("Hintergrundbeleuchtung: %s" % (bl.path or "nicht steuerbar"), flush=True)
+    relays = Relays()
+    print("Relais-Abfrage: %s" % ("pinctrl GPIO " + ",".join(map(str, RELAY_GPIO))
+                                  if relays.use else "pinctrl fehlt, nur SvxLink-Meldungen"),
+          flush=True)
+    touch = Touch() if TOUCH else None
+    panel = Panel()
+    last_key = None
+    last_rr = None
+    while True:
+        now = time.time()
+        sysinfo.update(now, check_service=True)
+        st = read_status(args.status_dir)
+        rr = st.get("rr_last")
+        relays.update(now, force=rr != last_rr)
+        last_rr = rr
+        bl.update(st, now)
+        panel.tick(st, now)
+        key = (int(now), panel.state(), tuple(sorted(st.items())), sysinfo.text, sysinfo.svx_ok,
+               tuple(sorted(relays.state.items())))
+        if key != last_key:
+            fb.show(render(st, sysinfo, now, relays, panel))
+            last_key = key
+        if not touch:
+            time.sleep(POLL_S)
+            continue
+        for x, y in touch.wait(POLL_S, now):
+            now = time.time()
+            # Ist das Display gedimmt, weckt der erste Tipp es nur auf
+            if not bl.dimmed:
+                panel.tap(x, y, st, sysinfo.svx_ok, now)
+            bl.dimmed = False
+            bl.last_activity = now
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

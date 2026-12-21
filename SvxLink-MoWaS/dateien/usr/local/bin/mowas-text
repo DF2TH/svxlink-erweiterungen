@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+#
+# MoWaS: Ansagetext fuer Piper erzeugen (Hillen-EDV, Version 1.2)
+#
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+#   mowas-text meldung.xml              voller Text aus der CAP-XML (bevorzugt)
+#   mowas-text --json meldung.json      Notfall: nur Titel/Datum aus der JSON
+#
+# Der Text wird auf stdout ausgegeben (UTF-8).
+#
+
+import datetime
+import json
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+# Rufzeichen kommt von json-processor (CALL in /etc/svxlink/mowas.conf oder
+# CALLSIGN aus svxlink.conf). Buchstabiert, sonst liest Piper ein Wort.
+import os
+_call = re.sub(r"[^A-Za-z0-9]", "",
+               re.split(r"[-/ ]", os.environ.get("MOWAS_CALL", "").strip())[0]).upper()
+CALL = " ".join(_call) if _call else "das Relais"
+NS = {"c": "urn:oasis:names:tc:emergency:cap:1.2"}
+MONATE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli",
+          "August", "September", "Oktober", "November", "Dezember"]
+TLDS = ("www", "de", "com", "org", "net", "eu", "info")
+
+
+def t(el, path):
+    x = el.find(path, NS) if el is not None else None
+    return (x.text or "").strip() if x is not None else ""
+
+
+# Piper liest "16." als "sechzehn" mit Satzende, deshalb Ordnungszahlen ausschreiben
+_EINER = ["", "ein", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun",
+          "zehn", "elf", "zwölf", "dreizehn", "vierzehn", "fünfzehn", "sechzehn",
+          "siebzehn", "achtzehn", "neunzehn"]
+_ZEHNER = {2: "zwanzig", 3: "dreißig", 4: "vierzig", 5: "fünfzig", 6: "sechzig",
+           7: "siebzig", 8: "achtzig", 9: "neunzig"}
+
+
+def ordnungszahl(n, davor=""):
+    """16 -> sechzehnter; nach "dem", "am", "vom" ... sechzehnten; nach "der" sechzehnte"""
+    if n < 20:
+        s = {1: "ers", 3: "drit", 7: "sieb", 8: "ach"}.get(n, _EINER[n]) + "t"
+    else:
+        s = (_EINER[n % 10] + "und" if n % 10 else "") + _ZEHNER[n // 10] + "st"
+    # Wort vor dem Datum; bei "vom 16. bis 18." zaehlt "vom" fuer beide
+    m = re.search(r"(\w+)\s+(?:\d{1,2}\.(?:\d{1,2}\.)?(?:\d{4})?\s*(?:und|oder|bis|,|-|–)\s*)*$", davor)
+    w = m.group(1).lower() if m else ""
+    if w in ("am", "dem", "den", "des", "vom", "zum", "beim", "im", "ab", "bis", "seit", "nächsten"):
+        return s + "en"
+    return s + ("e" if w in ("der", "die", "das") else "er")
+
+
+def datum(s):
+    """16.12.2026 und 16. Dezember sprechbar machen"""
+    def zahl(m):
+        d, mon, y = int(m.group(1)), int(m.group(2)), m.group(3)
+        if not (1 <= d <= 31 and 1 <= mon <= 12):
+            return m.group(0)
+        if y and len(y) == 2:
+            y = "20" + y
+        return "%s %s%s" % (ordnungszahl(d, s[:m.start()]), MONATE[mon - 1], " " + y if y else "")
+    s = re.sub(r"(?<![\d.])(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})?(?!\d)", zahl, s)
+    # "16." vor Monat, Komma oder kleingeschriebenem Wort ist kein Satzende
+    return re.sub(r"(?<![\d.,:])([1-9]\d?)\.(?=,|\s+(?:[a-zäöü]|(?:%s|Advent|Weihnachts(?:feier)?tag|"
+                  r"Geburtstag|Jubiläum|Mal)\b))" % "|".join(MONATE),
+                  lambda m: ordnungszahl(int(m.group(1)), m.string[:m.start()]), s)
+
+
+def sprechbar(s):
+    """Internetadressen buchstabieren, Absaetze zu Saetzen machen."""
+    def dom(m):
+        parts = m.group(0).rstrip(".").split(".")
+        return " Punkt ".join(" ".join(p) if p.lower() in TLDS else p for p in parts)
+    s = re.sub(r"https?://", "", s)
+    s = re.sub(r"\b(?:www\.)?[\w-]+(?:\.[\w-]+)*\.(?:de|com|org|net|eu|info)\b(/\S*)?",
+               lambda m: dom(re.match(r"[^/]+", m.group(0))), s)
+    s = datum(s)
+    absaetze = [re.sub(r"\s+", " ", a).strip() for a in re.split(r"\n\s*\n", s)]
+    return " ".join(a if a[-1:] in ".!?:" else a + "." for a in absaetze if a)
+
+
+def zeit(iso):
+    try:
+        d = datetime.datetime.fromisoformat(iso)
+    except ValueError:
+        return ""
+    z = "vom %s %s um %d Uhr" % (ordnungszahl(d.day, "vom "), MONATE[d.month - 1], d.hour)
+    return z + (" %d" % d.minute if d.minute else "")
+
+
+def ohne_kategorie(titel):
+    # "2.4 Sirenen-Fehlausloesung" -> "Sirenen-Fehlausloesung"
+    return re.sub(r"^\d+(\.\d+)*\s+", "", titel.strip())
+
+
+def aus_xml(path):
+    root = ET.parse(path).getroot()
+    infos = root.findall("c:info", NS)
+    info = next((i for i in infos if t(i, "c:language").upper().startswith("DE")),
+                infos[0] if infos else None)
+    status, typ = t(root, "c:status"), t(root, "c:msgType")
+    absender = ""
+    if info is not None:
+        for p in info.findall("c:parameter", NS):
+            if t(p, "c:valueName") == "sender_langname":
+                absender = t(p, "c:value")
+    gebiet = ", ".join(t(a, "c:areaDesc") for a in
+                       (info.findall("c:area", NS) if info is not None else [])
+                       if t(a, "c:areaDesc"))
+
+    s = ["Achtung, hier ist %s mit einer amtlichen Warnmeldung." % CALL]
+    if status == "Exercise":
+        s.append("Dies ist eine Übung.")
+    elif status == "Test":
+        s.append("Dies ist ein Test.")
+    art = {"Cancel": "Aufhebung der Meldung",
+           "Update": "Aktualisierung"}.get(typ, t(info, "c:event") or "Meldung")
+    s.append(" ".join(x for x in (art, "der " + absender if absender else "",
+                                  zeit(t(root, "c:sent"))) if x) + ".")
+    head = ohne_kategorie(t(info, "c:headline"))
+    if head:
+        s.append(sprechbar(head))
+    if gebiet:
+        s.append("Betroffenes Gebiet: %s." % gebiet)
+    desc = t(info, "c:description")
+    if desc:
+        s.append(sprechbar(desc))
+    instr = t(info, "c:instruction")
+    if instr and instr not in desc:
+        s.append("Handlungsempfehlung: " + sprechbar(instr))
+    s.append("Ende der Meldung.")
+    return "\n".join(s)
+
+
+def aus_json(path):
+    with open(path, encoding="utf-8-sig") as fh:
+        j = json.load(fh)
+    s = ["Achtung, hier ist %s mit einer amtlichen Warnmeldung." % CALL]
+    z = zeit(j.get("date", ""))
+    if z:
+        s.append("Meldung %s." % z)
+    titel = ohne_kategorie(j.get("title", ""))
+    s.append(sprechbar(titel) if titel else "Der Meldungstext ist nicht verfügbar.")
+    s.append("Ende der Meldung.")
+    return "\n".join(s)
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--json":
+        txt = aus_json(args[1])
+    elif len(args) == 1:
+        txt = aus_xml(args[0])
+    else:
+        sys.exit("Aufruf: mowas-text meldung.xml | mowas-text --json meldung.json")
+    sys.stdout.buffer.write((txt + "\n").encode("utf-8"))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ET.ParseError, ValueError) as e:
+        sys.exit("mowas-text: %s" % e)

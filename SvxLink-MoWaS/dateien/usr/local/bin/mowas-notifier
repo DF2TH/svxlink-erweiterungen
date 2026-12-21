@@ -1,0 +1,25 @@
+#!/bin/bash
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+#
+# MoWaS: Eingangsverzeichnis ueberwachen und jede fertig hochgeladene
+# JSON-Datei an json-processor uebergeben.
+#
+# close_write / moved_to: erst reagieren, wenn der FTP-Upload abgeschlossen ist
+#
+
+IN_DIR=/tmp/mowas
+PROCESSOR=/usr/local/bin/json-processor
+
+mkdir -p "$IN_DIR"
+
+# Dateien, die schon vor dem Start angekommen sind
+for f in "$IN_DIR"/*.json; do
+  [[ -f "$f" ]] && "$PROCESSOR" "$f"
+done
+
+inotifywait -m -q -e close_write -e moved_to --format '%f' "$IN_DIR" |
+while read -r FILE; do
+  [[ "$FILE" == *.json ]] && "$PROCESSOR" "$IN_DIR/$FILE"
+done

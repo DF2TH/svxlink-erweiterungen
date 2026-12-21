@@ -1,0 +1,282 @@
+#!/bin/bash
+#
+# MoWaS: JSON-Meldung auswerten, Ansage erzeugen, fuer SvxLink umwandeln und
+# die Aussendung per DTMF-PTY ausloesen.
+#
+# Hillen-EDV, Version 1.2
+#
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Die Ansage wird mit Piper (Stimme Thorsten) aus dem vollen
+# Meldungstext der CAP-XML erzeugt. Reihenfolge:
+#   1. XML laden -> mowas-text -> Piper
+#   2. sonst die fertige WAV des MoWaS-Servers
+#   3. sonst Piper mit Titel und Datum aus der JSON
+#
+# Aufruf durch mowas-notifier:  json-processor /tmp/mowas/<datei>.json
+#
+# Einstellungen: /etc/svxlink/mowas.conf (ueberschreibt die Vorgaben unten)
+#
+# Benoetigt: jq, wget, sox (fuer MP3 zusaetzlich: libsox-fmt-mp3),
+#            python3, Piper unter /opt/piper (install-piper.sh)
+#
+
+IN_DIR=/tmp/mowas                 # Eingang (FTP) und Ablage der WAVs
+FAIL_DIR=/tmp/mowas/fehler        # fehlerhafte JSON-Dateien landen hier
+PTY=/dev/shm/svxDtmfCtrl          # = DTMF_CTRL_PTY in svxlink.conf
+OPEN_DTMF=6                       # = OPEN_ON_DTMF der Relais-Logik; leer = Relais nicht oeffnen
+MOWAS_ID=163912174                # Kennung des MoWaS-Befehls (wie im Tcl-Teil)
+TG_CMD=""                         # vorher Sprechgruppe waehlen, z. B. Makro "D0#"; leer = aus
+CALL=""                           # Rufzeichen fuer die Ansage; leer = aus svxlink.conf
+TG_WAIT=3                         # Sekunden bis zur Aussendung (TG-Wechsel, Ansage)
+REPEAT_AFTER=120                  # Wiederholung so viele s nach Ende der Ansage; 0 = aus
+REPEAT_TEXT="Wiederholung der Warnmeldung."
+# Piper: etwas langsamer (length_scale), deutlicher (noise), Pausen zwischen Saetzen
+PIPER_OPTS=(--length_scale 1.15 --noise_scale 0.5 --noise_w 0.6 --sentence_silence 0.4)
+# Klang fuer Funk, gleich wie bei den Textansagen (relais-ansage): Tiefen weg,
+# 2,5 kHz betont, leise Laute angehoben. "gain -l 12" bestimmt die Lautheit.
+KLANG=(gain -n -3 highpass 280 0.707q equalizer 2500 0.8q 6 sinc -3600
+       compand 0.004,0.09 6:-90,-90,-26,-26,0,-15.6 gain -n gain -l 12 gain -n -1)
+PIPER=/opt/piper/piper
+VOICE=/opt/piper/voices/de_DE-thorsten-medium.onnx
+TEXTER=/usr/local/bin/mowas-text
+CONF=/etc/svxlink/mowas.conf
+
+# Eigene Einstellungen (Datei gehoert root, nur einfache NAME=wert-Zeilen)
+# shellcheck source=/dev/null
+[[ -r "$CONF" ]] && source "$CONF"
+CMD_PREFIX="${OPEN_DTMF}${MOWAS_ID}"
+if [[ -z "$CALL" ]]; then
+  CALL=$(sed -n 's/^[[:space:]]*CALLSIGN[[:space:]]*=[[:space:]]*//p' /etc/svxlink/svxlink.conf 2>/dev/null | head -n 1 | tr -d '"\r')
+fi
+export MOWAS_CALL="$CALL"
+
+FILE="$1"
+TMP=""
+WORK=""
+XMLF=""
+TXT=""
+PERR=""
+
+log()  { logger -t mowas "$*"; }
+cleanup() { rm -f "$WORK" "$TMP" "$XMLF" "$TXT" "$PERR"; }
+fail() {
+  log "FEHLER: $*"
+  mkdir -p "$FAIL_DIR"
+  # Kopie der Meldung zur Analyse aufheben (auch wenn das Original schon weg ist)
+  # (mktemp legt mit 600 an - die Kopie soll fuer alle lesbar sein)
+  [[ -n "$WORK" && -s "$WORK" ]] && cp -f "$WORK" "$FAIL_DIR/$(basename "$FILE")" \
+    && chmod 644 "$FAIL_DIR/$(basename "$FILE")"
+  rm -f "$FILE"
+  cleanup
+  exit 1
+}
+
+# Erste erreichbare URL aus der Liste nach $2 laden
+fetch() {
+  local url
+  for url in $1; do
+    log "Lade: $url"
+    if wget -q -T 20 -t 2 -O "$2" "$url" && [[ -s "$2" ]]; then
+      return 0
+    fi
+    log "nicht erreichbar: $url"
+  done
+  return 1
+}
+
+# Text aus $TXT mit Piper sprechen lassen, Ergebnis nach $TMP (WAV 22 kHz)
+speak() {
+  [[ -x "$PIPER" && -s "$VOICE" ]] || { log "Piper fehlt ($PIPER, $VOICE)"; return 1; }
+  local t0=$SECONDS
+  if "$PIPER" --model "$VOICE" "${PIPER_OPTS[@]}" --output_file "$TMP" < "$TXT" 2> "$PERR" \
+      && [[ -s "$TMP" ]]; then
+    log "Piper fertig nach $((SECONDS - t0)) s"
+    return 0
+  fi
+  log "Piper fehlgeschlagen: $(tail -n 3 "$PERR" | tr '\n' ' ')"
+  return 1
+}
+
+# Nur JSON-Dateien verarbeiten (die erzeugten WAVs loesen auch Ereignisse aus)
+[[ "$FILE" == *.json ]] || exit 0
+[[ -f "$FILE" ]] || exit 0
+
+log "Verarbeite JSON-Datei: $FILE ($(stat -c %s "$FILE" 2>/dev/null) Bytes)"
+
+# Sofort eine Arbeitskopie ziehen: der Absender loescht Testdateien direkt
+# nach dem Upload wieder ("Cleanup"), das darf die Verarbeitung nicht stoeren.
+WORK=$(mktemp /tmp/mowas-json.XXXXXX)
+if [[ -f "$FILE" && ! -r "$FILE" ]]; then
+  log "FEHLER: keine Leserechte fuer $FILE ($(ls -l "$FILE" 2>&1)) - Datei bleibt liegen"
+  rm -f "$WORK"
+  exit 1
+fi
+if ! cp "$FILE" "$WORK" 2>/dev/null || [[ ! -s "$WORK" ]]; then
+  log "Datei schon wieder weg oder leer (vom Absender geloescht?): $FILE"
+  rm -f "$WORK"
+  exit 0
+fi
+
+# UTF-8-BOM entfernen (aeltere jq-Versionen lehnen Dateien mit BOM ab)
+sed -i '1s/^\xEF\xBB\xBF//' "$WORK"
+
+JQ_ERR=$(jq -e . "$WORK" 2>&1 >/dev/null) \
+  || fail "keine gueltige JSON-Datei: $FILE - jq: ${JQ_ERR:-leere Ausgabe}"
+
+ID=$(jq -r '.id // empty' "$WORK")
+DATE=$(jq -r '.date // empty' "$WORK")
+TITLE=$(jq -r '.title // empty' "$WORK")
+TARGET=$(jq -r '.target[]? // empty' "$WORK" | tr '\n' ' ')
+# Erst Internet, dann HAMNET
+XML_URLS=$(jq -r '(.url.xml.internet // []) + (.url.xml.hamnet // []) | .[]' "$WORK")
+AUDIO_URLS=$(jq -r '(.url.audio.internet // []) + (.url.audio.hamnet // []) | .[]' "$WORK")
+
+log "ID: $ID | Datum: $DATE | Titel: $TITLE | Ziel: $TARGET"
+
+XMLF=$(mktemp --suffix=.xml /tmp/mowas-xml.XXXXXX)
+TXT=$(mktemp --suffix=.txt /tmp/mowas-text.XXXXXX)
+PERR=$(mktemp /tmp/mowas-piper.XXXXXX)
+TMP=$(mktemp --suffix=.wav /tmp/mowas-download.XXXXXX)
+SRC=""
+
+# 1. Voller Meldungstext aus der CAP-XML, gesprochen von Piper
+if [[ -n "$XML_URLS" ]] && fetch "$XML_URLS" "$XMLF"; then
+  if python3 "$TEXTER" "$XMLF" > "$TXT" 2> "$PERR" && [[ -s "$TXT" ]]; then
+    log "Ansagetext ($(wc -w < "$TXT") Woerter): $(head -c 300 "$TXT" | tr '\n' ' ')"
+    speak && SRC="Piper (XML)"
+  else
+    log "XML nicht auswertbar: $(tail -n 1 "$PERR")"
+  fi
+fi
+
+# 2. Notfall: fertige WAV vom MoWaS-Server
+if [[ -z "$SRC" && -n "$AUDIO_URLS" ]]; then
+  # passende Endung, sox erkennt daran das Format
+  EXT="$(head -n 1 <<< "$AUDIO_URLS")"
+  EXT="${EXT##*/}"; EXT="${EXT%%\?*}"; EXT="${EXT##*.}"
+  [[ "$EXT" =~ ^[A-Za-z0-9]{2,4}$ ]] || EXT=wav
+  rm -f "$TMP"; TMP=$(mktemp --suffix=".$EXT" /tmp/mowas-download.XXXXXX)
+  fetch "$AUDIO_URLS" "$TMP" && SRC="Server-WAV"
+fi
+
+# 3. Notfall: nur Titel und Datum aus der JSON, gesprochen von Piper
+if [[ -z "$SRC" ]]; then
+  rm -f "$TMP"; TMP=$(mktemp --suffix=.wav /tmp/mowas-download.XXXXXX)
+  if python3 "$TEXTER" --json "$WORK" > "$TXT" 2> "$PERR" && [[ -s "$TXT" ]]; then
+    speak && SRC="Piper (nur Titel)"
+  fi
+fi
+
+[[ -n "$SRC" ]] || fail "keine Ansage erzeugbar (XML, Server-WAV und Piper fehlgeschlagen)"
+log "Quelle der Ansage: $SRC"
+
+# Eindeutigen Zeitstempel als Dateiname waehlen
+new_epoch() {
+  local e
+  e=$(date +%s)
+  while [[ -e "$IN_DIR/$e.wav" ]]; do e=$((e + 1)); done
+  echo "$e"
+}
+epoch=$(new_epoch)
+WAV="$IN_DIR/$epoch.wav"
+
+# In das SvxLink-Format umwandeln (16 kHz, mono, 16 bit) und fuer Funk
+# aufbereiten. Scheitert die Aufbereitung, wird ohne sie umgewandelt - eine
+# Warnmeldung darf nicht am Klang scheitern.
+to_svx() {
+  sox "$1" -r 16000 -c 1 -b 16 "$2" "${KLANG[@]}" 2> "$PERR" && return 0
+  log "Klang nicht anwendbar, sende ohne: $(tail -n 1 "$PERR")"
+  sox "$1" -r 16000 -c 1 -b 16 "$2" gain -n -3 2> "$PERR"
+}
+to_svx "$TMP" "$WAV" \
+  || fail "Umwandlung mit sox fehlgeschlagen ($TMP -> $WAV): $(tail -n 2 "$PERR" | tr '\n' ' ')"
+DUR=$(soxi -D "$WAV" 2>/dev/null | cut -d. -f1)
+log "Ansage: ${DUR:-?} s"
+
+# Steuerverbindung zu SvxLink suchen.
+# Der Link in /dev/shm gehoert svxlink. Wegen fs.protected_symlinks darf ihm
+# ein anderer Benutzer (auch root) in /dev/shm nicht folgen - deshalb das Ziel
+# (/dev/pts/N) selbst auslesen und direkt dorthin schreiben.
+pty_dev() {
+  local d="$PTY"
+  [[ -L "$PTY" ]] && d=$(readlink "$PTY")
+  [[ -c "$d" ]] || return 1
+  echo "$d"
+}
+
+# Ist DTMF ueber den Empfaenger gesperrt, laesst SvxLink nur angekuendigte
+# Folgen durch (siehe Logic.d/25-bedienung.tcl). Fehlt COMMAND_PTY, gibt es auch
+# keine Sperre - dann ist nichts zu tun.
+CTRL_PTY=/dev/shm/svxRepeaterCtrl  # = COMMAND_PTY in svxlink.conf
+announce() {
+  local c="$CTRL_PTY"
+  [[ -L "$CTRL_PTY" ]] && c=$(readlink "$CTRL_PTY")
+  [[ -c "$c" ]] || return 0
+  echo "EVENT dtmf_erlaubt $1" > "$c" || log "Ankuendigung ueber $CTRL_PTY fehlgeschlagen"
+  sleep 0.3
+}
+
+# Aussendung: erst Sprechgruppe waehlen (Makro aus [Macros]), dann abspielen
+send() {
+  local dev
+  dev=$(pty_dev) || return 1
+  if [[ -n "$TG_CMD" ]]; then
+    announce "$TG_CMD"
+    echo "$TG_CMD" > "$dev" || return 1
+    log "Sprechgruppe gewaehlt mit $TG_CMD, warte $TG_WAIT s"
+    sleep "$TG_WAIT"
+  fi
+  announce "${CMD_PREFIX}$1#"
+  echo "${CMD_PREFIX}$1#" > "$dev"
+}
+
+if ! send "$epoch"; then
+  log "Diagnose: $(id) | Link: $(ls -l "$PTY" 2>&1) | Ziel: $(ls -l "$(readlink "$PTY")" 2>&1)"
+  fail "SvxLink-PTY $PTY fehlt oder nicht beschreibbar - laeuft SvxLink?"
+fi
+log "Aussendung ausgeloest: $WAV"
+
+# Wiederholung im Hintergrund, damit neue Meldungen nicht warten muessen.
+# Vor die Wiederholung kommt "Wiederholung der Warnmeldung."
+if (( REPEAT_AFTER > 0 )); then
+  (
+    sleep $(( ${DUR:-60} + TG_WAIT + REPEAT_AFTER ))
+    R_TXT=$(mktemp --suffix=.txt /tmp/mowas-text.XXXXXX)
+    R_RAW=$(mktemp --suffix=.wav /tmp/mowas-wdh.XXXXXX)
+    R_INT=$(mktemp --suffix=.wav /tmp/mowas-wdh.XXXXXX)
+    PERR=$(mktemp /tmp/mowas-piper.XXXXXX)
+    e2=$(new_epoch)
+    W2="$IN_DIR/$e2.wav"
+    echo "$REPEAT_TEXT" > "$R_TXT"
+    if "$PIPER" --model "$VOICE" "${PIPER_OPTS[@]}" --output_file "$R_RAW" \
+         < "$R_TXT" 2> "$PERR" \
+       && to_svx "$R_RAW" "$R_INT" && sox "$R_INT" "$WAV" "$W2" 2> "$PERR"; then
+      :
+    else
+      log "Wiederholung ohne Vorspann ($(tail -n 1 "$PERR"))"
+      cp -f "$WAV" "$W2"
+    fi
+    if send "$e2"; then
+      log "Wiederholung ausgeloest: $W2"
+      # Titel erneuern, sonst ordnen Display und Webseite ihn der
+      # Wiederholung nicht mehr zu (Zeitabgleich mit der Aussendung)
+      printf '%s' "${TITLE:-MoWaS-Meldung}" > /dev/shm/svxstatus/mowas_title 2>/dev/null
+    else
+      log "FEHLER: Wiederholung nicht moeglich - SvxLink-PTY fehlt"
+    fi
+    rm -f "$R_TXT" "$R_RAW" "$R_INT" "$PERR"
+  ) < /dev/null > /dev/null 2>&1 &
+  log "Wiederholung geplant in $(( ${DUR:-60} + TG_WAIT + REPEAT_AFTER )) s"
+fi
+
+# Titel fuer das Relais-Display ablegen (Fehler hier sind egal)
+mkdir -p /dev/shm/svxstatus 2>/dev/null \
+  && printf '%s' "${TITLE:-MoWaS-Meldung}" > /dev/shm/svxstatus/mowas_title 2>/dev/null
+
+rm -f "$FILE"
+cleanup
+
+# Alte WAVs aufraeumen (aelter als 1 Tag)
+find "$IN_DIR" -maxdepth 1 -name '*.wav' -mmin +1440 -delete

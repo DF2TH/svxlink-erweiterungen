@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+#
+# Relais-Web: schickt den Relais-Status an die Webseite (WordPress-Plugin
+# "SvxLink Relais-Status"). Hillen-EDV, Version 1.3
+#
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Liest dieselbe Statusablage wie relais-display (/dev/shm/svxstatus) und
+# benutzt dessen Einstellungen (/etc/svxlink/relais-display.conf: Rufzeichen,
+# QRG, Sprechgruppen-Namen).
+# Gesendet wird bei jeder Aenderung, sonst einmal pro Minute als Lebenszeichen.
+# Die Fernschaltung (Relais 1-4, PIN) wird absichtlich NICHT gesendet.
+#
+# Einstellungen: /etc/svxlink/relais-web.conf
+#   URL=https://<ihre-seite>/wp-json/svxstatus/v1/status
+#   KEY=<Schluessel aus WordPress, Einstellungen -> Relais-Status>
+#   SHOW_CALLS=1          0 = keine Rufzeichen auf der Webseite
+#   CONTROL=0             1 = Bedienung ueber die Webseite erlauben (Passwort dort)
+#   CONTROL_ALLOW=tg,dtmf,txoff,txon     was die Webseite schalten darf,
+#                         zusaetzlich moeglich: ansage (Textansagen, relais-ansage)
+#
+# Bedienung: Der Pi ist von aussen nicht erreichbar. Er fragt selbst bei der
+# Webseite nach, ob ein Befehl wartet, und fuehrt nur die hier bekannten
+# Befehle aus (Sprechgruppe aus TG_BUTTONS, DTMF-Sperre, Sender).
+#
+# Aufruf:
+#   relais-web              Dauerbetrieb
+#   relais-web --once       einmal senden und Antwort zeigen (Test)
+#   relais-web --print      nur anzeigen, was gesendet wuerde
+#
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+CONF = "/etc/svxlink/relais-web.conf"
+HEARTBEAT_S = 60       # spaetestens so oft senden
+MIN_GAP_S = 1.0        # nie oefter als so senden
+RETRY_S = 30           # nach einem Fehler so lange warten
+POLL_S = 0.5
+CMD_IDLE_S = 10        # so oft nach Befehlen fragen, wenn niemand angemeldet ist
+CMD_FAST_S = 2         # ... solange jemand auf der Webseite angemeldet ist
+CMD_MAX_AGE_S = 30     # aeltere Befehle nie mehr ausfuehren
+CONTROL_WORDS = ("tg", "dtmf", "txoff", "txon", "ansage")
+
+# Einstellungen und Lesefunktionen aus relais-display uebernehmen
+_here = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load(name):
+    loader = importlib.machinery.SourceFileLoader(
+        name.replace("-", "_"), os.path.join(_here, name))
+    mod = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+rd = _load("relais-display")
+# Textansagen nur, wenn relais-ansage installiert ist
+ra = _load("relais-ansage") if os.path.exists(os.path.join(_here, "relais-ansage")) else None
+
+
+def read_conf(path):
+    conf = {"URL": "", "KEY": "", "SHOW_CALLS": "1", "CONTROL": "0",
+            "CONTROL_ALLOW": "tg,dtmf,txoff,txon"}
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            conf[k.strip().upper()] = v.strip().strip('"').strip("'")
+    return conf
+
+
+def smeter_json(siglev):
+    """S-Meter fuer die Webseite: dB ueber S0 (0-114, S9 = 54) und Anzeige."""
+    if siglev is None:
+        return None
+    db, txt = rd.smeter(siglev)
+    return {"db": round(db, 1), "text": txt}
+
+
+def build(st, sysinfo, now, show_calls=True, allow=()):
+    """Statusdaten fuer die Webseite (ohne Fernschaltung)."""
+    val, since = rd.val, rd.since
+    rpt = val(st, "rpt", "0") == "1"
+    reason = val(st, "rpt_reason")
+    reason_txt = (rd.REASONS_UP if rpt else rd.REASONS_DOWN).get(reason, "")
+    try:
+        tg_nr = int(val(st, "tg", "0"))
+    except ValueError:
+        tg_nr = 0
+
+    def split(key):
+        p = val(st, key).split()
+        if len(p) != 2:
+            return None
+        try:
+            tg = int(p[0])
+        except ValueError:
+            tg = 0
+        return tg, p[1]
+
+    talker = split("talker")
+    sig, sig_last = rd.siglev_info(st, now)
+    last = split("talker_last")
+    mts = since(st, "mowas")
+    mowas = None
+    if mts:
+        title = val(st, "mowas_title") if since(st, "mowas_title") >= mts - 120 else ""
+        mowas = {"t": int(mts), "title": title}
+
+    data = {
+        "now": int(now),
+        "station": {"call": rd.CALLSIGN, "qrg": rd.QRG_TEXT, "loc": rd.LOCATION,
+                    "refl": rd.REFLECTOR, "rx": rd.RX_TEXT},
+        "rpt": {"on": rpt, "reason": reason_txt, "since": int(since(st, "rpt"))},
+        "tx": {"on": val(st, "tx", "0") == "1", "since": int(since(st, "tx")),
+               "off": not rd.is_online(st)},
+        "sql": {"on": val(st, "sql", "0") == "1", "since": int(since(st, "sql")),
+                "siglev": sig, "last": sig_last[0] if sig_last else None,
+                "last_t": int(sig_last[1]) if sig_last else 0,
+                "s": smeter_json(sig), "last_s": smeter_json(sig_last[0] if sig_last else None),
+                "smeter": bool(getattr(rd, "SMETER", True))},
+        "refl": {"on": val(st, "refl", "0") == "1"},
+        "tg": {"nr": tg_nr, "text": rd.tg_text(str(tg_nr))},
+        "talker": ({"call": talker[1] if show_calls else "Station aktiv",
+                    "tg": talker[0]} if talker else None),
+        "last": ({"call": last[1], "tg": last[0], "t": int(since(st, "talker_last"))}
+                 if last and show_calls else None),
+        "mowas": mowas,
+        "sys": {"text": sysinfo.text, "svx_ok": sysinfo.svx_ok},
+    }
+    if allow:
+        # Nur fuer angemeldete Bediener, die Webseite zeigt es nicht oeffentlich
+        data["ctl"] = {
+            "tx": rd.is_online(st), "dtmf_lock": rd.dtmf_locked(st),
+            "allow": list(allow),
+            "btn": [{"nr": nr, "label": name} for name, nr, _ in rd.TG_BUTTONS],
+        }
+        if "ansage" in allow:
+            data["ctl"]["say"] = ra.listing()
+    return data
+
+
+def allowed(conf):
+    """Erlaubte Befehle laut relais-web.conf, leer = Bedienung aus."""
+    if conf.get("CONTROL", "0") != "1":
+        return ()
+    words = [w.strip().lower() for w in conf.get("CONTROL_ALLOW", "").split(",")]
+    return tuple(w for w in CONTROL_WORDS if w in words
+                 and (w != "ansage" or (ra and os.path.isdir(ra.DIR))))
+
+
+class Control:
+    """Holt Befehle von der Webseite ab und fuehrt sie aus."""
+
+    def __init__(self, status_url, key, allow):
+        self.url = re.sub(r"/status/?$", "/command", status_url)
+        self.key, self.allow = key, allow
+        self.next = 0.0
+        self.done = []             # Ergebnisse fuer die naechste Abfrage
+        self.seen = []             # schon ausgefuehrte Befehle, nie doppelt
+        self.failing = False
+
+    def execute(self, cmd, st, svx_ok):
+        """Einen Befehl pruefen und ausfuehren. Gibt (ok, Text) zurueck."""
+        act, v = cmd.get("a"), cmd.get("v")
+        if act in ("say", "say_del"):
+            return self.announce(act, v)
+        if type(v) is not int:
+            return False, "Ung\u00fcltiger Befehl"
+        if act == "tx" and v in (0, 1):
+            word = "txon" if v else "txoff"
+        elif act == "dtmf_lock" and v in (0, 1):
+            word = "dtmf"
+        elif act == "tg" and v in [nr for _, nr, _ in rd.TG_BUTTONS]:
+            word = "tg"
+        else:
+            return False, "Ung\u00fcltiger Befehl"
+        if word not in self.allow:
+            return False, "Am Relais nicht freigegeben"
+        if not svx_ok:
+            return False, "SvxLink l\u00e4uft nicht"
+        try:
+            if act == "tg":
+                if not rd.is_online(st):
+                    return False, "Sender ist aus \u2013 erst wieder einschalten"
+                rd.send_tg(v)
+                return True, ""
+            kept = rd.send_setting("ONLINE" if act == "tx" else "DTMF_RX_LOCK", str(v))
+            return True, "" if kept else "Gilt nur bis zum Neustart (Sender.conf)"
+        except rd.SwitchError as e:
+            return False, str(e)
+
+    def announce(self, act, v):
+        """Textansage ablegen oder loeschen, senden uebernimmt relais-ansage."""
+        if "ansage" not in self.allow:
+            return False, "Am Relais nicht freigegeben"
+        try:
+            if act == "say" and isinstance(v, dict):
+                return True, ra.submit(v.get("text"), v.get("times"), v.get("until"),
+                                       v.get("ident", False))
+            if act == "say_del" and isinstance(v, str):
+                return True, ra.remove(v)
+            return False, "Ung\u00fcltiger Befehl"
+        except ra.TextError as e:
+            return False, str(e)
+        except OSError as e:
+            print("Ansage: %s" % e, flush=True)
+            return False, "Ordner %s nicht beschreibbar" % ra.DIR
+
+    def handle(self, cmds, st, svx_ok):
+        for c in cmds if isinstance(cmds, list) else []:
+            if not isinstance(c, dict):
+                continue
+            cid = str(c.get("id", ""))
+            age = c.get("age")
+            if not re.match(r"^[0-9a-f]{16}$", cid) or cid in self.seen:
+                continue
+            self.seen = self.seen[-49:] + [cid]
+            if not isinstance(age, (int, float)) or not 0 <= age <= CMD_MAX_AGE_S:
+                ok, msg = False, "Befehl zu alt, nicht ausgef\u00fchrt"
+            else:
+                ok, msg = self.execute(c, st, svx_ok)
+            what = c.get("v")
+            if isinstance(what, dict):
+                what = repr(what.get("text"))[:80]
+            print("Webseite: %s=%s %s" % (c.get("a"), what,
+                                          "ausgefuehrt" if ok else "abgelehnt: " + msg),
+                  flush=True)
+            self.done.append({"id": cid, "ok": ok, "msg": msg})
+
+    def poll(self, now, status_dir, svx_ok):
+        if not self.allow or now < self.next:
+            return
+        sent = self.done
+        try:
+            code, body = post(self.url, self.key, {"done": sent}, limit=32768)
+            res = json.loads(body)
+            self.done = self.done[len(sent):]
+            self.handle(res.get("cmds"), rd.read_status(status_dir), svx_ok)
+            if self.failing:
+                print("Bedienung: Webseite wieder erreichbar", flush=True)
+                self.failing = False
+            # Ergebnis gleich zurueckmelden, sonst im Takt weiterfragen
+            self.next = now + (0 if self.done else
+                               CMD_FAST_S if res.get("active") else CMD_IDLE_S)
+        except Exception as e:
+            code = e.code if isinstance(e, urllib.error.HTTPError) else 0
+            if not self.failing:
+                print("Bedienung: Abfrage fehlgeschlagen: %s%s" % (
+                    e, " - Plugin 1.2.0 installiert?" if code == 404 else ""), flush=True)
+                self.failing = True
+            self.next = now + (300 if code in (403, 404) else RETRY_S)
+
+
+def post(url, key, data, limit=500):
+    # Schluessel auch im JSON: manche Hoster entfernen eigene Kopfzeilen
+    body = json.dumps(dict(data, key=key), ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Relais-Key": key,
+        "User-Agent": "svxlink-relais-web/1.0",
+    })
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return r.status, r.read(limit).decode("utf-8", "replace")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Relais-Status an die Webseite")
+    ap.add_argument("--conf", default=CONF)
+    ap.add_argument("--status-dir", default=rd.STATUS_DIR)
+    ap.add_argument("--once", action="store_true", help="einmal senden (Test)")
+    ap.add_argument("--print", action="store_true", help="nur anzeigen, nichts senden")
+    args = ap.parse_args()
+
+    sysinfo = rd.SysInfo()
+    if args.print:
+        sysinfo.update(time.time(), check_service=True)
+        conf = read_conf(args.conf) if os.path.exists(args.conf) else {"SHOW_CALLS": "1"}
+        data = build(rd.read_status(args.status_dir), sysinfo, time.time(),
+                     conf.get("SHOW_CALLS", "1") != "0", allowed(conf))
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+
+    conf = read_conf(args.conf)
+    url, key = conf.get("URL", ""), conf.get("KEY", "")
+    show_calls = conf.get("SHOW_CALLS", "1") != "0"
+    allow = allowed(conf)
+    if allow and not url.startswith(("https://", "http://127.0.0.1")):
+        sys.exit("Bedienung (CONTROL=1) nur mit https-Adresse in URL")
+    if not url or not key:
+        sys.exit("URL und KEY muessen in %s stehen" % args.conf)
+
+    if args.once:
+        sysinfo.update(time.time(), check_service=True)
+        data = build(rd.read_status(args.status_dir), sysinfo, time.time(), show_calls, allow)
+        try:
+            print(post(url, key, data))
+        except urllib.error.HTTPError as e:
+            if e.code == 403:
+                # Zum Vergleich mit WordPress, ohne den ganzen Schluessel zu zeigen
+                print("Schluessel in %s: %d Zeichen, beginnt mit '%s', endet mit '%s'"
+                      % (args.conf, len(key), key[:4], key[-4:]))
+            sys.exit("HTTP %d (Server: %s, Typ: %s): %s" % (
+                e.code, e.headers.get("Server", "?"), e.headers.get("Content-Type", "?"),
+                e.read(400).decode("utf-8", "replace")))
+        except Exception as e:
+            sys.exit("Fehler: %s" % e)
+        return
+
+    print("Relais-Web: sende an %s (Rufzeichen %s)"
+          % (url, "an" if show_calls else "aus"), flush=True)
+    print("Bedienung ueber die Webseite: %s" % (", ".join(allow) or "aus"), flush=True)
+    control = Control(url, key, allow)
+    last_sig = None
+    last_sent = 0.0
+    retry_at = 0.0
+    failing = False
+    while True:
+        now = time.time()
+        sysinfo.update(now, check_service=True)
+        data = build(rd.read_status(args.status_dir), sysinfo, now, show_calls, allow)
+        # Aenderung = alles ausser Zeitstempel und Systemzeile
+        sig = json.dumps({k: v for k, v in data.items() if k not in ("now", "sys")},
+                         sort_keys=True) + str(data["sys"]["svx_ok"])
+        due = sig != last_sig or now - last_sent >= HEARTBEAT_S
+        if due and now >= retry_at and now - last_sent >= MIN_GAP_S:
+            try:
+                post(url, key, data)
+                last_sig, last_sent = sig, now
+                if failing:
+                    print("Webseite wieder erreichbar", flush=True)
+                    failing = False
+            except Exception as e:
+                if isinstance(e, urllib.error.HTTPError):
+                    msg = "HTTP %d" % e.code
+                else:
+                    msg = str(e)
+                if not failing:
+                    print("Senden fehlgeschlagen: %s (neuer Versuch alle %d s)"
+                          % (msg, RETRY_S), flush=True)
+                    failing = True
+                retry_at = now + RETRY_S
+        control.poll(now, args.status_dir, sysinfo.svx_ok)
+        time.sleep(POLL_S)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

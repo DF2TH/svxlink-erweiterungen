@@ -1,0 +1,20 @@
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+[Unit]
+Description=MoWaS-Warnmeldungen fuer SvxLink (Eingang /tmp/mowas)
+After=svxlink.service
+Wants=svxlink.service
+
+[Service]
+User=svxlink
+# Eingangsordner fuer den FTP-Upload anlegen ("+" = als root)
+ExecStartPre=+/bin/mkdir -p /tmp/mowas
+ExecStartPre=+/bin/chown svxlink:svxlink /tmp/mowas
+ExecStartPre=+/bin/chmod 775 /tmp/mowas
+ExecStart=/usr/local/bin/mowas-notifier
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+[Unit]
+Description=Relais-Ansage (Textdateien aus /srv/ansagen senden)
+After=svxlink.service
+
+[Service]
+User=svxlink
+UMask=0002
+ExecStart=/usr/bin/python3 /usr/local/bin/relais-ansage
+Restart=always
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

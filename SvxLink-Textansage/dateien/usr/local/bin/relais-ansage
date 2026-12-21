@@ -1,0 +1,817 @@
+#!/usr/bin/env python3
+#
+# Relais-Ansage (Hillen-EDV): Textdateien als Sprachansage ueber das Relais senden
+#
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Jede Datei /srv/ansagen/*.txt ist eine Ansage. Nur Text = einmal senden,
+# sobald das Relais frei ist. Mit Kopfzeilen (danach eine Leerzeile) zu festen
+# Zeiten:
+#
+#   Zeiten: 12:00, 18:30          Uhrzeiten, taeglich
+#   Tage: Mo, Mi                  nur an diesen Wochentagen (freiwillig)
+#   Ab: 14.12.2026                erster Tag (freiwillig)
+#   Bis: 16.12.2026               letzter Tag (sonst 14 Tage ab Dateidatum)
+#
+#   Am Mittwoch ist OV-Abend ...
+#
+# Statt "Zeiten:" geht auch   Stundenkennung: ja   - dann haengt SvxLink die
+# Ansage jede Stunde an die lange Kennung an (siehe send_long_ident in
+# events.d/local/Logic.d/50-textansage.tcl), ohne "Bis:" so lange, bis die Datei geloescht wird.
+#
+# Erledigte Dateien wandern nach gesendet/, fehlerhafte nach fehler/. Eine
+# geplante Ansage beendet man, indem man die Datei loescht. Die Webseite
+# (relais-web) legt ihre Ansagen ebenfalls hier ab.
+#
+# Gesendet wird nur auf das geschlossene Relais, nie in ein laufendes Gespraech
+# und nicht rund um eine MoWaS-Meldung.
+#
+# Aufruf:
+#   relais-ansage                         Dauerbetrieb (Dienst)
+#   relais-ansage --probe datei.txt       nicht senden: Text zeigen, WAV erzeugen
+#
+# Einstellungen (freiwillig): /etc/svxlink/relais-ansage.conf, siehe load_conf
+#
+# Wetter: mit WETTER=1 und WETTER_LAT/WETTER_LON in der Einstellungsdatei
+# holt der Dienst kurz vor jeder vollen Stunde Temperatur und Bewoelkung beim
+# Deutschen Wetterdienst (ueber api.brightsky.dev) und haengt sie an die lange
+# Kennung, vor die Textansagen. Ohne Internet entfaellt nur das Wetter.
+#   relais-ansage --wetter                nicht senden: Wettersatz zeigen, WAV erzeugen
+# Aussprache anpassen: /srv/ansagen/aussprache.conf, je Zeile  Wort = Sprechweise
+#
+
+import argparse
+import datetime
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+DIR = "/srv/ansagen"
+INTRO = "Hier ist %s mit einer Information."     # %s = Rufzeichen, buchstabiert
+INTRO_ID = "Es folgt eine Information."           # nach der langen Kennung
+OUTRO = ""                                       # z. B. "Ende der Information."
+MAX_CHARS = 800            # rund eine Minute Sprechzeit
+MAX_IDENT = 3              # Ansagen an der Stundenkennung, gleichzeitig
+MAX_TIMES = 6              # Sendezeiten je Tag und Ansage
+DEFAULT_DAYS = 14          # Laufzeit ohne "Bis:"
+QUIET_S = 10               # so lange muss das Relais schon zu sein
+MAX_WAIT_S = 30 * 60       # so lange wartet eine Sendezeit auf freies Relais
+MAX_WAIT_ONCE_S = 6 * 3600 # ... eine einmalige Ansage
+MOWAS_GAP_S = 600          # Abstand zu einer MoWaS-Meldung (samt Wiederholung)
+POLL_S = 2
+IDENT_LIST = "/dev/shm/relais-ansage-kennung"    # liest SvxLink zur vollen Stunde
+# Wetter (Einstellungen siehe load_conf)
+WETTER = False
+WETTER_ORT = ""
+WETTER_LAT = WETTER_LON = None
+WETTER_URL = "https://api.brightsky.dev/current_weather?lat=%.4f&lon=%.4f"
+WETTER_AB_MIN = 50         # ab dieser Minute fuer die naechste volle Stunde holen
+WETTER_RETRY_S = 120       # neuer Versuch nach einem Fehler
+WETTER_GUELTIG_S = 75 * 60 # so lange darf ein Wettersatz gesendet werden
+WETTER_MAX_ALTER_S = 3 * 3600   # aelterer Messwert wird nicht angesagt
+HEAD = re.compile(r"(zeiten|zeit|tage|ab|bis|stundenkennung)\s*:\s*(.*)$", re.I)
+
+PIPER = "/opt/piper/piper"
+VOICE = "/opt/piper/voices/de_DE-thorsten-medium.onnx"
+PIPER_OPTS = ["--length_scale", "1.15", "--noise_scale", "0.5", "--noise_w", "0.6",
+              "--sentence_silence", "0.4"]
+# Klang fuer Funk, wie Hoerprobe "3-klarer" der Infotafel: Tiefen weg, Hoehen um
+# 2,5 kHz betont, leise Laute angehoben, Pegel auf -1 dBFS
+KLANG = ["gain", "-n", "-3", "highpass", "280", "0.707q",
+         "equalizer", "2500", "0.8q", "6", "sinc", "-3600",
+         "compand", "0.004,0.09", "6:-90,-90,-26,-26,0,-15.6",
+         "gain", "-n", "gain", "-l", "12", "gain", "-n", "-1"]
+
+_here = os.path.dirname(os.path.abspath(__file__))
+_loader = importlib.machinery.SourceFileLoader(
+    "relais_display", os.path.join(_here, "relais-display"))
+_spec = importlib.util.spec_from_loader("relais_display", _loader)
+rd = importlib.util.module_from_spec(_spec)
+_loader.exec_module(rd)
+
+MONATE = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli",
+          "August", "September", "Oktober", "November", "Dezember"]
+TAGE = ["mo", "di", "mi", "do", "fr", "sa", "so"]
+ZIFFERN = dict(zip("0123456789", "null eins zwei drei vier fünf sechs sieben "
+                                 "acht neun".split()))
+# Was Piper sonst als Wort liest
+WOERTER = {"OV": "Ofau", "OVV": "Ofau Vau", "DARC": "D A R C", "VFDB": "V F D B",
+           "QRG": "Q R G", "QTH": "Q T H", "QSO": "Q S O", "QSL": "Q S L",
+           "UKW": "U K W", "DTMF": "D T M F", "TG": "Sprechgruppe",
+           "MHz": "Megahertz", "kHz": "Kilohertz", "Hz": "Hertz"}
+
+# Kurze Teile von Internetadressen, die als Wort gelesen werden
+LESBAR = {"info", "funk", "club", "mail", "post", "haus", "amt", "ham", "app"}
+
+
+def load_conf(path="/etc/svxlink/relais-ansage.conf"):
+    """Vorspann, Stimme und Tempo aus der Einstellungsdatei, falls vorhanden."""
+    global INTRO, INTRO_ID, OUTRO, VOICE, WETTER, WETTER_ORT, WETTER_LAT, WETTER_LON
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return
+    c = {}
+    for line in lines:
+        k, sep, v = line.partition("=")
+        if sep and not k.strip().startswith("#"):
+            c[k.strip().upper()] = v.strip().strip('"')
+    INTRO = c.get("INTRO", INTRO)
+    INTRO_ID = c.get("INTRO_ID", INTRO_ID)
+    OUTRO = c.get("OUTRO", OUTRO)
+    VOICE = c.get("VOICE", "") or VOICE
+    try:
+        tempo = float(c.get("TEMPO", "").replace(",", ".") or PIPER_OPTS[1])
+        if 0.5 <= tempo <= 2:
+            PIPER_OPTS[1] = str(tempo)
+    except ValueError:
+        print("%s: TEMPO ist keine Zahl" % path, flush=True)
+    WETTER = c.get("WETTER", "0").lower() in ("1", "ja", "yes", "true", "an")
+    WETTER_ORT = c.get("WETTER_ORT", WETTER_ORT)
+    try:
+        lat = float(c.get("WETTER_LAT", "").replace(",", "."))
+        lon = float(c.get("WETTER_LON", "").replace(",", "."))
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            WETTER_LAT, WETTER_LON = lat, lon
+    except ValueError:
+        pass
+    if WETTER and WETTER_LAT is None:
+        print("%s: WETTER=1, aber WETTER_LAT/WETTER_LON fehlen oder stimmen nicht"
+              " - kein Wetter" % path, flush=True)
+        WETTER = False
+
+
+load_conf()
+
+
+class TextError(Exception):
+    """Ansage nicht verwendbar; der Text erklaert warum."""
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+# ---------------------------------------------------------------- Datei lesen
+def decode(raw):
+    """Auch Dateien aus dem Windows-Editor richtig lesen."""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", "replace")
+
+
+def parse_date(s):
+    m = re.match(r"(\d{1,2})\.(\d{1,2})\.(\d{4})$", s.strip())
+    try:
+        if not m:
+            raise ValueError
+        return datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        raise TextError("Datum '%s' nicht verstanden (Beispiel: 16.12.2026)" % s.strip())
+
+
+def parse_times(s):
+    out = []
+    for p in re.split(r"[,;\s]+", s.replace("Uhr", " ").strip()):
+        if not p:
+            continue
+        m = re.match(r"(\d{1,2})(?:[:.](\d{2}))?$", p)
+        if not m or int(m.group(1)) > 23 or int(m.group(2) or 0) > 59:
+            raise TextError("Uhrzeit '%s' nicht verstanden (Beispiel: 12:00, 18:30)" % p)
+        out.append((int(m.group(1)), int(m.group(2) or 0)))
+    out = sorted(set(out))
+    if not out:
+        raise TextError("Nach 'Zeiten:' steht keine Uhrzeit")
+    if len(out) > MAX_TIMES:
+        raise TextError("Höchstens %d Zeiten je Tag" % MAX_TIMES)
+    return out
+
+
+def parse(content, day):
+    """Dateiinhalt -> dict(text, times, days, start, end)."""
+    content = content.replace("\r\n", "\n").replace("\r", "\n").strip()
+    a = {"times": [], "days": list(range(7)), "start": None, "end": None,
+         "ident": False}
+    head, sep, rest = content.partition("\n\n")
+    known = HEAD
+    lines = head.split("\n")
+    if all(known.match(x.strip()) for x in lines):
+        if not sep:
+            raise TextError("Nach den Kopfzeilen fehlt eine Leerzeile und der Text")
+        for x in lines:
+            k, v = known.match(x.strip()).groups()
+            k = k.lower()
+            if k in ("zeit", "zeiten"):
+                a["times"] = parse_times(v)
+            elif k == "tage":
+                days = [p[:2].lower() for p in re.split(r"[,;\s]+", v.strip()) if p]
+                if not days or any(p not in TAGE for p in days):
+                    raise TextError("Tage nicht verstanden (Beispiel: Mo, Mi, Fr)")
+                a["days"] = sorted({TAGE.index(p) for p in days})
+            elif k == "stundenkennung":
+                if v.strip().lower() not in ("ja", "nein"):
+                    raise TextError("Nach 'Stundenkennung:' muss ja oder nein stehen")
+                a["ident"] = v.strip().lower() == "ja"
+            elif k == "ab":
+                a["start"] = parse_date(v)
+            else:
+                a["end"] = parse_date(v)
+        if a["times"] and a["ident"]:
+            raise TextError("Entweder 'Zeiten:' oder 'Stundenkennung: ja', nicht beides")
+        if not a["times"] and not a["ident"] and (a["start"] or a["end"] or len(a["days"]) < 7):
+            raise TextError("Zu 'Tage', 'Ab' oder 'Bis' gehört auch 'Zeiten:'"
+                            " oder 'Stundenkennung: ja'")
+        content = rest.strip()
+    elif known.match(lines[0].strip()):
+        raise TextError("Nach den Kopfzeilen fehlt eine Leerzeile")
+    content = re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", " ", content).strip()
+    if not content:
+        raise TextError("Die Ansage hat keinen Text")
+    if len(content) > MAX_CHARS:
+        raise TextError("Text zu lang: %d Zeichen, erlaubt sind %d"
+                        % (len(content), MAX_CHARS))
+    a["text"] = content
+    if a["times"] and not a["end"]:
+        a["end"] = day + datetime.timedelta(days=DEFAULT_DAYS)
+    return a
+
+
+# ---------------------------------------------------------------- Aussprache
+def spell(s):
+    """DB0XYZ -> D B 0 X Y Z, i03 -> I null drei"""
+    return " ".join(ZIFFERN.get(c, c.upper()) for c in s if c.isalnum())
+
+
+# Piper liest "16." als "sechzehn" mit Satzende, deshalb Ordnungszahlen ausschreiben
+_EINER = ["", "ein", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun",
+          "zehn", "elf", "zwölf", "dreizehn", "vierzehn", "fünfzehn", "sechzehn",
+          "siebzehn", "achtzehn", "neunzehn"]
+_ZEHNER = {2: "zwanzig", 3: "dreißig", 4: "vierzig", 5: "fünfzig", 6: "sechzig",
+           7: "siebzig", 8: "achtzig", 9: "neunzig"}
+
+
+def ordnungszahl(n, davor=""):
+    """16 -> sechzehnter; nach "dem", "am", "vom" ... sechzehnten; nach "der" sechzehnte"""
+    if n < 20:
+        s = {1: "ers", 3: "drit", 7: "sieb", 8: "ach"}.get(n, _EINER[n]) + "t"
+    else:
+        s = (_EINER[n % 10] + "und" if n % 10 else "") + _ZEHNER[n // 10] + "st"
+    # Wort vor dem Datum; bei "vom 16. bis 18." zaehlt "vom" fuer beide
+    m = re.search(r"(\w+)\s+(?:\d{1,2}\.(?:\d{1,2}\.)?(?:\d{4})?\s*(?:und|oder|bis|,|-|–)\s*)*$", davor)
+    w = m.group(1).lower() if m else ""
+    if w in ("am", "dem", "den", "des", "vom", "zum", "beim", "im", "ab", "bis", "seit", "nächsten"):
+        return s + "en"
+    return s + ("e" if w in ("der", "die", "das") else "er")
+
+
+def datum(s):
+    """16.12.2026 und 16. Dezember sprechbar machen"""
+    def zahl(m):
+        d, mon, y = int(m.group(1)), int(m.group(2)), m.group(3)
+        if not (1 <= d <= 31 and 1 <= mon <= 12):
+            return m.group(0)
+        if y and len(y) == 2:
+            y = "20" + y
+        return "%s %s%s" % (ordnungszahl(d, s[:m.start()]), MONATE[mon - 1], " " + y if y else "")
+    s = re.sub(r"(?<![\d.])(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})?(?!\d)", zahl, s)
+    # "16." vor Monat, Komma oder kleingeschriebenem Wort ist kein Satzende
+    return re.sub(r"(?<![\d.,:])([1-9]\d?)\.(?=,|\s+(?:[a-zäöü]|(?:%s|Advent|Weihnachts(?:feier)?tag|"
+                  r"Geburtstag|Jubiläum|Mal)\b))" % "|".join(MONATE),
+                  lambda m: ordnungszahl(int(m.group(1)), m.string[:m.start()]), s)
+
+
+def part(p):
+    """Teil einer Internetadresse: kurze Teile buchstabieren, Woerter lesen."""
+    if (len(p) <= 4 and p.lower() not in LESBAR) or re.search(r"\d", p):
+        return spell(p)
+    return p.replace("-", " Minus ").replace("_", " Unterstrich ")
+
+
+def speakable(s, extra=None):
+    words = dict(WOERTER, **(extra or {}))
+    keep = []                       # fertige Stuecke vor weiteren Regeln schuetzen
+
+    def hold(txt):
+        keep.append(txt)
+        return "\x01%d\x02" % (len(keep) - 1)
+
+    def mail(m):
+        return hold(" Punkt ".join(part(p) for p in m.group(1).split("."))
+                    + " ät " + " Punkt ".join(part(p) for p in m.group(2).split(".")))
+
+    def url(m):
+        host, path = m.group(1), (m.group(2) or "")
+        tail = ""
+        while path and path[-1] in ".,;:!?)":
+            tail, path = path[-1] + tail, path[:-1]
+        txt = " Punkt ".join(part(p) for p in host.split("."))
+        for p in path.strip("/").split("/"):
+            if p:
+                txt += ", Schrägstrich, " + " Punkt ".join(
+                    part(x) for x in p.split(".") if x)
+        return hold(txt) + tail
+
+    def clock(m):
+        h, mi = int(m.group(1)), int(m.group(2))
+        if h > 23 or mi > 59:
+            return m.group(0)
+        return "%d Uhr%s" % (h, " %d" % mi if mi else "")
+
+    # Eigene Woerter zuerst, auch mehrteilige wie "beispiel.de/x01"
+    for w in sorted(extra or {}, key=len, reverse=True):
+        s = re.sub(r"(?<!\w)%s(?!\w)" % re.escape(w), lambda m, w=w: hold(extra[w]), s)
+    s = re.sub(r"\b([\w.+-]+)@([\w-]+(?:\.[\w-]+)+)", mail, s)
+    s = re.sub(r"(?:https?://)?\b((?:[A-Za-z0-9äöü-]+\.)+"
+               r"(?:de|com|org|net|eu|info|radio|at|ch|nl))\b(/\S*)?", url, s)
+    s = datum(s)
+    s = re.sub(r"\b(\d{1,2}):(\d{2})(?:\s*Uhr)?\b", clock, s)
+    # Rufzeichen und Ortsverbaende (X01)
+    s = re.sub(r"\b(?:[A-Z]{1,2}\d[A-Z]{1,4}|[A-Z]\d{2})\b", lambda m: hold(spell(m.group(0))), s)
+    for w in sorted(words, key=len, reverse=True):
+        s = re.sub(r"(?<!\w)%s(?!\w)" % re.escape(w), lambda m, w=w: words[w], s)
+    s = re.sub("\x01(\\d+)\x02", lambda m: keep[int(m.group(1))], s)
+    out = [re.sub(r"\s+", " ", a).strip() for a in re.split(r"\n\s*\n", s)]
+    return " ".join(a if a[-1:] in ".!?:" else a + "." for a in out if a)
+
+
+def read_extra():
+    extra = {}
+    try:
+        with open(os.path.join(DIR, "aussprache.conf"), "rb") as fh:
+            for line in decode(fh.read()).splitlines():
+                k, sep, v = line.partition("=")
+                if sep and k.strip() and v.strip() and not k.strip().startswith("#"):
+                    extra[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return extra
+
+
+def full_text(text, ident=False):
+    intro = INTRO_ID if ident else INTRO
+    parts = [intro.replace("%s", spell(rd.CALLSIGN)),
+             speakable(text, read_extra()), OUTRO]
+    return " ".join(p for p in parts if p)
+
+
+# ---------------------------------------------------------------- Wetter
+WOLKEN_ICON = {"clear-day": "wolkenlos", "clear-night": "wolkenlos",
+               "partly-cloudy-day": "wolkig", "partly-cloudy-night": "wolkig",
+               "cloudy": "bedeckt"}
+WETTERLAGE = {"fog": "Nebel", "rain": "Regen", "sleet": "Schneeregen", "snow": "Schnee",
+              "hail": "Hagel", "thunderstorm": "Gewitter"}
+
+
+def wetter_holen():
+    """Aktuelle Werte der naechsten DWD-Station (Bright Sky). Gibt ein dict."""
+    req = urllib.request.Request(WETTER_URL % (WETTER_LAT, WETTER_LON),
+                                 headers={"User-Agent": "relais-ansage (SvxLink)"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            w = json.loads(r.read(200000).decode("utf-8"))["weather"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise TextError("Wetter nicht abrufbar: %s" % e)
+    if not isinstance(w, dict):
+        raise TextError("Wetter nicht abrufbar: unerwartete Antwort")
+    return w
+
+
+def wetter_satz(w, now):
+    """Sprechbarer Satz aus den Bright-Sky-Werten, z. B.
+    'Das Wetter in Musterstadt: 9 Grad, bedeckt, Regen.'"""
+    temp = w.get("temperature")
+    if not isinstance(temp, (int, float)):
+        raise TextError("Wetter: keine Temperatur")
+    try:
+        ts = datetime.datetime.fromisoformat(str(w.get("timestamp"))).timestamp()
+    except ValueError:
+        raise TextError("Wetter: Zeitstempel fehlt")
+    if now - ts > WETTER_MAX_ALTER_S:
+        raise TextError("Wetter: Messwert ist %d Minuten alt" % ((now - ts) // 60))
+    t = int(round(temp))
+    grad = {0: "null Grad", 1: "ein Grad", -1: "minus ein Grad"}.get(
+        t, ("minus %d Grad" % -t) if t < 0 else "%d Grad" % t)
+    teile = [grad]
+    wolken = w.get("cloud_cover")
+    if isinstance(wolken, (int, float)):
+        teile.append("wolkenlos" if wolken <= 12 else "leicht bewölkt" if wolken <= 37 else
+                     "wolkig" if wolken <= 62 else "stark bewölkt" if wolken <= 87 else "bedeckt")
+    elif w.get("icon") in WOLKEN_ICON:
+        teile.append(WOLKEN_ICON[w["icon"]])
+    lage = WETTERLAGE.get(w.get("condition"))
+    if lage:
+        teile.append(lage)
+    kopf = "Das Wetter in %s" % WETTER_ORT if WETTER_ORT else "Das aktuelle Wetter"
+    return "%s: %s." % (kopf, ", ".join(teile))
+
+
+# ---------------------------------------------------------------- Sprache
+def make_wav(spoken):
+    """WAV zum Text erzeugen (oder vorhandene nehmen). Gibt (Kennung, Pfad)."""
+    wid = hashlib.sha256(repr((spoken, VOICE, PIPER_OPTS, KLANG)).encode()).hexdigest()[:16]
+    d = os.path.join(DIR, ".wav")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, wid + ".wav")
+    if os.path.exists(path):
+        return wid, path
+    raw, tmp = path + ".roh.wav", path + ".neu.wav"
+    t0 = time.time()
+    try:
+        subprocess.run([PIPER, "--model", VOICE] + PIPER_OPTS + ["--output_file", raw],
+                       input=spoken.encode("utf-8") + b"\n", capture_output=True,
+                       timeout=600, check=True)
+        # SvxLink-Format (16 kHz mono) und Klang fuer Funk
+        subprocess.run(["sox", raw, "-r", "16000", "-c", "1", "-b", "16", tmp] + KLANG,
+                       capture_output=True, timeout=120, check=True)
+        os.replace(tmp, path)
+    except subprocess.CalledProcessError as e:
+        raise TextError("Spracherzeugung fehlgeschlagen: "
+                        + e.stderr.decode("utf-8", "replace").strip()[-200:])
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise TextError("Spracherzeugung fehlgeschlagen: %s" % e)
+    finally:
+        for f in (raw, tmp):
+            if os.path.exists(f):
+                os.remove(f)
+    log("Sprache erzeugt in %d s: %s" % (time.time() - t0, spoken[:200]))
+    return wid, path
+
+
+# ---------------------------------------------------------------- Dienst
+def relay_free(st, now):
+    """(frei, Grund) - nie in ein Gespraech oder eine Warnmeldung hinein."""
+    if not rd.is_online(st):
+        return False, "Sender ist abgeschaltet"
+    m = rd.since(st, "mowas")
+    if m and 0 <= now - m < MOWAS_GAP_S:
+        return False, "MoWaS-Meldung hat Vorrang"
+    if (rd.val(st, "rpt", "0") == "1" or rd.val(st, "sql", "0") == "1"
+            or rd.val(st, "tx", "0") == "1" or rd.val(st, "talker")):
+        return False, "Relais ist belegt"
+    last = max(rd.since(st, k) for k in ("rpt", "sql", "tx", "talker"))
+    if now - last < QUIET_S:
+        return False, "Relais ist belegt"
+    return True, ""
+
+
+def trigger(wid, status_dir):
+    """Aussendung ausloesen und auf die Bestaetigung von SvxLink warten."""
+    t0 = time.time()
+    try:
+        rd.write_pty(rd.COMMAND_PTY, "EVENT ansage_senden %s\n" % wid)
+    except OSError as e:
+        return "SvxLink nicht erreichbar (COMMAND_PTY): %s" % e
+    while time.time() - t0 < 5:
+        st = rd.read_status(status_dir)
+        if rd.val(st, "ansage") == wid and rd.since(st, "ansage") >= t0 - 1:
+            return ""
+        time.sleep(0.2)
+    return "SvxLink hat die Aussendung nicht bestätigt (Logic.tcl aktuell?)"
+
+
+class Service:
+    def __init__(self, status_dir):
+        self.status_dir = status_dir
+        self.files = {}            # Name -> dict (gelesene Ansage)
+        self.state_file = os.path.join(DIR, ".stand.json")
+        try:
+            with open(self.state_file, encoding="utf-8") as fh:
+                self.sent = {a["name"]: a["sent"] for a in json.load(fh) if a.get("sent")}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            self.sent = {}         # Name -> letzte erledigte Sendezeit (Epoch)
+        self.written = None
+        self.ident_rows, self.ident_at = None, 0
+        self.ident_all = None
+        self.retry_at = 0
+        self.why = None
+        self.wetter = None         # (WAV-Kennung, Abrufzeit)
+        self.wetter_retry = 0
+        self.wetter_fehler = None
+
+    def update_weather(self, now):
+        """Kurz vor jeder vollen Stunde (und nach dem Start) das Wetter holen."""
+        if not WETTER:
+            self.wetter = None
+            return
+        if now < self.wetter_retry:
+            return
+        if self.wetter and (time.localtime(now).tm_min < WETTER_AB_MIN
+                            or now - self.wetter[1] < 15 * 60):
+            return
+        try:
+            satz = wetter_satz(wetter_holen(), now)
+            wid, _ = make_wav(satz)
+        except TextError as e:
+            if str(e) != self.wetter_fehler:
+                log(str(e))
+            self.wetter_fehler = str(e)
+            self.wetter_retry = now + WETTER_RETRY_S
+            return
+        self.wetter_fehler = None
+        old = self.wetter[0] if self.wetter else None
+        self.wetter = (wid, now)
+        log("Wetter für die nächste Kennung: %s" % satz)
+        used = {a.get("wid") for a in self.files.values()}
+        if old and old != wid and old not in used:
+            try:
+                os.remove(os.path.join(DIR, ".wav", old + ".wav"))
+            except OSError:
+                pass
+
+    def move(self, name, sub, reason=""):
+        d = os.path.join(DIR, sub)
+        os.makedirs(d, exist_ok=True)
+        base = time.strftime("%Y%m%d-%H%M%S-") + name
+        try:
+            os.replace(os.path.join(DIR, name), os.path.join(d, base))
+            if reason:
+                with open(os.path.join(d, base + ".grund"), "w", encoding="utf-8") as fh:
+                    fh.write(reason + "\n")
+        except OSError as e:
+            # Nicht verschiebbar: merken, sonst kaeme die Ansage immer wieder
+            log("%s laesst sich nicht verschieben: %s" % (name, e))
+            if name in self.files:
+                self.files[name]["dead"] = True
+            return
+        self.files.pop(name, None)
+        self.sent.pop(name, None)
+
+    def scan(self, now):
+        names = set()
+        for name in sorted(os.listdir(DIR)):
+            path = os.path.join(DIR, name)
+            if name.startswith(".") or not name.lower().endswith(".txt"):
+                continue
+            try:
+                s = os.stat(path)
+            except OSError:
+                continue
+            if not os.path.isfile(path):
+                continue
+            names.add(name)
+            sig = (s.st_mtime, s.st_size)
+            old = self.files.get(name)
+            if old and old["sig"] == sig:
+                continue
+            seen = old if old and old.get("new") == sig else None
+            if not seen:
+                # Erst lesen, wenn der Upload fertig ist (zweimal gleich gross)
+                self.files[name] = {"sig": None, "new": sig, "since": now}
+                continue
+            if now - seen["since"] < 3:
+                continue
+            try:
+                with open(path, "rb") as fh:
+                    raw = fh.read(20000)
+                a = parse(decode(raw), datetime.date.fromtimestamp(s.st_mtime))
+                a.update(sig=sig, since=now)
+                self.files[name] = a
+                a["wid"], _ = make_wav(full_text(a["text"], a["ident"]))
+                log("Neue Ansage %s: %s" % (name, self.plan(a)))
+            except PermissionError:
+                self.files[name] = {"sig": sig}
+                log("%s: keine Leserechte" % name)
+            except (TextError, UnicodeError) as e:
+                log("%s: %s" % (name, e))
+                self.move(name, "fehler", str(e))
+        for name in set(self.files) - names:
+            self.files.pop(name)
+            self.sent.pop(name, None)
+
+    @staticmethod
+    def plan(a):
+        d = "" if len(a["days"]) == 7 else " ".join(TAGE[i].capitalize() for i in a["days"]) + " "
+        if a["ident"]:
+            return "%sstündlich mit der langen Kennung, bis %s" % (
+                d, a["end"].strftime("%d.%m.%Y") if a["end"] else "sie gelöscht wird")
+        if not a["times"]:
+            return "einmal, sobald das Relais frei ist"
+        t = ", ".join("%d:%02d" % x for x in a["times"])
+        return "%s%s Uhr, bis %s" % (d, t, a["end"].strftime("%d.%m.%Y"))
+
+    def due(self, name, a, now):
+        """Faellige Sendezeit (Epoch) oder None."""
+        if a["ident"]:
+            return None            # sendet SvxLink selbst
+        if not a["times"]:
+            return a["since"]
+        day = datetime.date.fromtimestamp(now)
+        for d in (day, day - datetime.timedelta(days=1)):      # Wartezeit ueber Mitternacht
+            if d.weekday() not in a["days"] or d > a["end"] or (a["start"] and d < a["start"]):
+                continue
+            for h, m in reversed(a["times"]):
+                t = datetime.datetime(d.year, d.month, d.day, h, m).timestamp()
+                if t <= now < t + MAX_WAIT_S and t > self.sent.get(name, 0) and t >= a["sig"][0] - 60:
+                    return t
+        return None
+
+    def step(self, now):
+        self.scan(now)
+        today = datetime.date.fromtimestamp(now)
+        jobs = []
+        for name, a in list(self.files.items()):
+            if "wid" not in a or a.get("dead"):
+                continue
+            t = self.due(name, a, now)
+            if not a["times"] and not a["ident"] and now - a["since"] > MAX_WAIT_ONCE_S:
+                self.move(name, "fehler", "Relais war %d Stunden nicht frei"
+                          % (MAX_WAIT_ONCE_S // 3600))
+            elif t is not None:
+                jobs.append((t, name, a))
+            elif a["end"] and today > a["end"]:
+                log("%s: abgelaufen" % name)
+                self.move(name, "gesendet")
+        if jobs and now >= self.retry_at:
+            t, name, a = min(jobs, key=lambda j: j[:2])
+            free, why = relay_free(rd.read_status(self.status_dir), now)
+            if not free:
+                if why != self.why:
+                    log("%s wartet: %s" % (name, why))
+                self.why = why
+            else:
+                self.why = None
+                err = trigger(a["wid"], self.status_dir)
+                if err:
+                    log("%s: %s" % (name, err))
+                    self.retry_at = now + 60
+                else:
+                    log("Gesendet: %s" % name)
+                    self.retry_at = now + QUIET_S    # die naechste nicht sofort hinterher
+                    if a["times"]:
+                        self.sent[name] = t
+                        a["last"] = now
+                    else:
+                        self.move(name, "gesendet")
+        self.update_weather(now)
+        self.write_ident(now)
+        self.save()
+
+    def write_ident(self, now):
+        """Liste fuer SvxLink, je Zeile: WAV-Kennung, Wochentage (1-7), ab, bis.
+
+        SvxLink prueft Tag und Datum selbst und beachtet die Liste nur, solange
+        sie frisch ist: steht dieser Dienst, kommen auch keine Ansagen mehr.
+        """
+        rows = ["%s %s %s %s" % (
+            a["wid"], "".join(str(i + 1) for i in a["days"]),
+            a["start"].strftime("%Y%m%d") if a["start"] else "00000000",
+            a["end"].strftime("%Y%m%d") if a["end"] else "99999999")
+            for n, a in sorted(self.files.items())
+            if "wid" in a and a["ident"] and not a.get("dead")]
+        if len(rows) > MAX_IDENT and rows != self.ident_all:
+            log("Nur die ersten %d Ansagen kommen an die Stundenkennung" % MAX_IDENT)
+        self.ident_all = rows
+        rows = rows[:MAX_IDENT]
+        # Wetter zuerst, zaehlt nicht zu MAX_IDENT; veraltet = weglassen
+        if self.wetter and now - self.wetter[1] < WETTER_GUELTIG_S:
+            rows.insert(0, "%s 1234567 00000000 99999999" % self.wetter[0])
+        if rows == self.ident_rows and 0 <= now - self.ident_at < 60:
+            return
+        tmp = IDENT_LIST + ".neu"
+        with open(tmp, "w") as fh:
+            fh.write("".join(r + "\n" for r in rows))
+        os.replace(tmp, IDENT_LIST)
+        self.ident_rows, self.ident_at = rows, now
+
+    def save(self):
+        """Stand fuer Neustart und Webseite."""
+        out = [{"name": n, "text": a["text"][:80], "plan": self.plan(a),
+                "sent": self.sent.get(n, 0), "ident": a["ident"]}
+               for n, a in sorted(self.files.items()) if "wid" in a and not a.get("dead")]
+        if out == self.written:
+            return
+        tmp = self.state_file + ".neu"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(out, fh, ensure_ascii=False)
+        os.replace(tmp, self.state_file)
+        self.written = out
+        # WAVs ohne Ansage aufraeumen (aelter als ein Tag)
+        used = {a.get("wid") for a in self.files.values()}
+        if self.wetter:
+            used.add(self.wetter[0])
+        d = os.path.join(DIR, ".wav")
+        for f in os.listdir(d) if os.path.isdir(d) else []:
+            p = os.path.join(d, f)
+            if f[:16] not in used and time.time() - os.path.getmtime(p) > 86400:
+                os.remove(p)
+
+
+# ---------------------------------------------------------------- fuer relais-web
+def file_id(name):
+    return hashlib.sha256(name.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def listing():
+    """Laufende Ansagen fuer die Webseite."""
+    try:
+        with open(os.path.join(DIR, ".stand.json"), encoding="utf-8") as fh:
+            return [{"id": file_id(a["name"]), "text": a["text"], "plan": a["plan"]}
+                    for a in json.load(fh)][:10]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def submit(text, times, until, ident=False):
+    """Ansage der Webseite als Datei ablegen. Wirft TextError/OSError."""
+    if not isinstance(text, str) or not isinstance(times, str) or not isinstance(until, str) \
+            or not isinstance(ident, bool):
+        raise TextError("Ungültige Ansage")
+    if len([n for n in os.listdir(DIR) if n.lower().endswith(".txt")]) >= 10:
+        raise TextError("Es warten schon 10 Ansagen")
+    body = text.strip()
+    if ident and times.strip():
+        raise TextError("Entweder Uhrzeiten oder die Stundenkennung, nicht beides")
+    if ident:
+        try:
+            with open(os.path.join(DIR, ".stand.json"), encoding="utf-8") as fh:
+                count = sum(1 for a in json.load(fh) if a.get("ident"))
+        except (OSError, ValueError, TypeError, AttributeError):
+            count = 0
+        if count >= MAX_IDENT:
+            raise TextError("An der Stundenkennung hängen schon %d Ansagen" % MAX_IDENT)
+    if ident or times.strip():
+        head = "Stundenkennung: ja" if ident else "Zeiten: " + " ".join(times.split())
+        if until.strip():
+            head += "\nBis: " + " ".join(until.split())
+        body = head + "\n\n" + body
+    elif HEAD.match(body.split("\n")[0]):
+        body = "Hinweis. " + body          # nie als Kopfzeile verstehen
+    a = parse(body, datetime.date.today())     # Fehler sofort melden
+    if a["end"] and a["end"] < datetime.date.today():
+        raise TextError("Das Enddatum liegt in der Vergangenheit")
+    name = time.strftime("web-%Y%m%d-%H%M%S.txt")
+    tmp = os.path.join(DIR, "." + name)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(body + "\n")
+    os.chmod(tmp, 0o664)
+    os.replace(tmp, os.path.join(DIR, name))
+    return "Angenommen: " + Service.plan(a)
+
+
+def remove(fid):
+    for n in os.listdir(DIR):
+        if n.lower().endswith(".txt") and not n.startswith(".") and file_id(n) == fid:
+            os.remove(os.path.join(DIR, n))
+            return "Ansage gelöscht"
+    raise TextError("Diese Ansage gibt es nicht mehr")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Textdateien als Ansage ueber das Relais senden")
+    ap.add_argument("--status-dir", default=rd.STATUS_DIR)
+    ap.add_argument("--probe", metavar="DATEI", help="nicht senden, nur Text und WAV erzeugen")
+    ap.add_argument("--wetter", action="store_true",
+                    help="nicht senden, nur Wettersatz zeigen und WAV erzeugen")
+    args = ap.parse_args()
+    if args.wetter:
+        if WETTER_LAT is None:
+            sys.exit("Fehler: WETTER_LAT/WETTER_LON in /etc/svxlink/relais-ansage.conf eintragen")
+        try:
+            satz = wetter_satz(wetter_holen(), time.time())
+            print("Wetter:   " + satz + ("" if WETTER else "   (WETTER=0: wird nicht gesendet)"))
+            print("WAV:      " + make_wav(satz)[1])
+        except (TextError, OSError) as e:
+            sys.exit("Fehler: %s" % e)
+        return
+    if args.probe:
+        try:
+            with open(args.probe, "rb") as fh:
+                a = parse(decode(fh.read()), datetime.date.today())
+            spoken = full_text(a["text"], a["ident"])
+            print("Plan:     " + Service.plan(a))
+            print("Gelesen:  " + spoken)
+            print("WAV:      " + make_wav(spoken)[1])
+        except (TextError, OSError) as e:
+            sys.exit("Fehler: %s" % e)
+        return
+    if not os.access(DIR, os.W_OK):
+        sys.exit("Kein Schreibrecht auf %s" % DIR)
+    log("Relais-Ansage: warte auf Textdateien in %s" % DIR)
+    svc = Service(args.status_dir)
+    while True:
+        try:
+            svc.step(time.time())
+        except OSError as e:
+            log("Fehler: %s" % e)
+            time.sleep(30)
+        time.sleep(POLL_S)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

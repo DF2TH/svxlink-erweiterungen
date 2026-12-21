@@ -1,0 +1,2 @@
+SvxLink-MoWaS 1.2 - Hillen-EDV
+MoWaS-Warnmeldungen mit Piper-Sprachausgabe ueber das Relais aussenden.

@@ -1,0 +1,17 @@
+# Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de> (Hillen-EDV)
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+[Unit]
+Description=Relais-Status an die Webseite senden (SvxLink)
+After=network-online.target svxlink.service
+Wants=network-online.target
+
+[Service]
+User=svxlink
+ExecStart=/usr/bin/python3 /usr/local/bin/relais-web
+Restart=always
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

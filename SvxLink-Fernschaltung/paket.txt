@@ -1,0 +1,2 @@
+SvxLink-Fernschaltung (ModuleRemoteRelay) 1.0 - Hillen-EDV
+Vier Relais per DTMF schalten, mit PIN-Schutz und Sperre nach Fehlversuchen.

@@ -1,0 +1,2 @@
+SvxLink-Ansagen 1.0 - Hillen-EDV
+24-Stunden-Zeitansage, Morsekennung ohne /R, Sprechgruppen mit Namen.
