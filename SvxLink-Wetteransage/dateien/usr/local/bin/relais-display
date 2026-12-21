@@ -862,7 +862,7 @@ def render(st, sysinfo, now, relays=None, panel=None):
     talker = val(st, "talker").split()
     if len(talker) == 2:
         d.rounded_rectangle((rx0, y + 6, rx1, y + rh - 6), radius=12, fill=BLUE)
-        d.text((rx0 + 14, y + 10 * k), "Es spricht (TG %s)" % talker[0],
+        d.text((rx0 + 14, y + 10 * k), "Aktiv (TG %s)" % talker[0],
                font=font(18), fill=TXT)
         text_c(d, (rx0, y + 34 * k, rx1, y + rh - 8), talker[1],
                fit(d, talker[1], int(44 * min(1, k + .1)), rx1 - rx0 - 24, True), TXT)
