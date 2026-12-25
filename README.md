@@ -58,6 +58,7 @@ Das Paket **SvxLink-Fernschaltung** beruht auf dem Modul
 [Module-Remote-Relay](https://github.com/F8ASB/Module-Remote-Relay) von Juan, F8ASB,
 und wurde für SvxLink 26.05 neu geschrieben und erweitert. Idee und Aufbau des
 ursprünglichen Moduls stammen von F8ASB. Merci !
+Die Veröffentlichung erfolgt mit freundlicher Zustimmung von F8ASB.
 
 Das Paket **SvxLink-MoWaS** beruht auf Dateien und Einstellungen des **DARC e.V.,
 Referat Notfunk**, und wurde überarbeitet und erweitert. Die Rechte an den
