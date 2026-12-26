@@ -11,10 +11,10 @@ text-to-speech announcements, weather, MoWaS warnings, remote relays). Documenta
 
 | Paket | Version | Inhalt |
 |---|---|---|
-| [SvxLink-Textansage](SvxLink-Textansage/) | 1.2 | Textdateien als Sprachansage über das Relais senden (Piper), auf Wunsch mit Wetter zur Stundenkennung. |
-| [SvxLink-Wetteransage](SvxLink-Wetteransage/) | 1.0 | Temperatur und Bewölkung jede Stunde mit der langen Kennung (DWD über Bright Sky, Piper). |
-| [SvxLink-Relais-Display](SvxLink-Relais-Display/) | 1.2 | Statusseite für ein Display am Raspberry Pi (Relais, Sender, Signalstärke, Reflektor, MoWaS). |
-| [SvxLink-Webstatus](SvxLink-Webstatus/) | 1.3 | Live-Status des Relais auf einer WordPress-Seite (Plugin + Sender auf dem Pi), mit Signalstärke. |
+| [SvxLink-Textansage](SvxLink-Textansage/) | 1.3 | Textdateien als Sprachansage über das Relais senden (Piper), auf Wunsch mit Wetter zur Stundenkennung. |
+| [SvxLink-Wetteransage](SvxLink-Wetteransage/) | 1.1 | Temperatur und Bewölkung jede Stunde mit der langen Kennung (DWD über Bright Sky, Piper). |
+| [SvxLink-Relais-Display](SvxLink-Relais-Display/) | 1.3 | Statusseite für ein Display am Raspberry Pi (Relais, Sender, Signalstärke, Reflektor, MoWaS). |
+| [SvxLink-Webstatus](SvxLink-Webstatus/) | 1.4 | Live-Status des Relais auf einer WordPress-Seite (Plugin + Sender auf dem Pi), mit Signalstärke. |
 | [SvxLink-MoWaS](SvxLink-MoWaS/) | 1.2 | MoWaS-Warnmeldungen mit Piper-Sprachausgabe über das Relais aussenden. |
 | [SvxLink-Ansagen](SvxLink-Ansagen/) | 1.0 | 24-Stunden-Zeitansage, Morsekennung ohne /R, Sprechgruppen mit Namen. |
 | [SvxLink-Fernschaltung](SvxLink-Fernschaltung/) | 1.0 | Vier Relais per DTMF schalten, mit PIN-Schutz und Sperre nach Fehlversuchen. |

@@ -5,7 +5,7 @@
  *
  * Plugin Name: SvxLink Relais-Status
  * Description: Zeigt den Live-Status eines SvxLink-Relais auf der Webseite. Der Raspberry Pi am Relais sendet seinen Zustand an diese Seite; der Shortcode [relais_status] zeigt ihn an. Unter /relais-app/ gibt es die Anzeige als App fürs Handy.
- * Version: 1.4.1
+ * Version: 1.5.0
  * Requires at least: 5.6
  * Requires PHP: 7.4
  * Author: Thomas Hillen, DF2TH
@@ -17,7 +17,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('SVXSTATUS_VERSION', '1.4.1');
+define('SVXSTATUS_VERSION', '1.5.0');
 define('SVXSTATUS_FILE', __FILE__);
 define('SVXSTATUS_OFFLINE_AFTER', 180); // s ohne Meldung vom Pi = "keine Verbindung"
 

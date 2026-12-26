@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # Relais-Web: schickt den Relais-Status an die Webseite (WordPress-Plugin
-# "SvxLink Relais-Status"). DF2TH, Version 1.3
+# "SvxLink Relais-Status"). DF2TH, Version 1.4
 #
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later
@@ -22,7 +22,8 @@
 #
 # Bedienung: Der Pi ist von aussen nicht erreichbar. Er fragt selbst bei der
 # Webseite nach, ob ein Befehl wartet, und fuehrt nur die hier bekannten
-# Befehle aus (Sprechgruppe aus TG_BUTTONS, DTMF-Sperre, Sender).
+# Befehle aus (Sprechgruppe aus TG_BUTTONS, Papagei, DTMF-Sperre, Sender).
+# Der Papagei gehoert zur Freigabe "tg".
 #
 # Aufruf:
 #   relais-web              Dauerbetrieb
@@ -145,6 +146,8 @@ def build(st, sysinfo, now, show_calls=True, allow=()):
         # Nur fuer angemeldete Bediener, die Webseite zeigt es nicht oeffentlich
         data["ctl"] = {
             "tx": rd.is_online(st), "dtmf_lock": rd.dtmf_locked(st),
+            "parrot": rd.parrot_on(st),
+            "parrot_label": rd.PARROT[0] if rd.PARROT else "",
             "allow": list(allow),
             "btn": [{"nr": nr, "label": name} for name, nr, _ in rd.TG_BUTTONS],
         }
@@ -184,6 +187,8 @@ class Control:
             word = "txon" if v else "txoff"
         elif act == "dtmf_lock" and v in (0, 1):
             word = "dtmf"
+        elif act == "parrot" and v in (0, 1) and rd.PARROT:
+            word = "tg"
         elif act == "tg" and v in [nr for _, nr, _ in rd.TG_BUTTONS]:
             word = "tg"
         else:
@@ -193,10 +198,13 @@ class Control:
         if not svx_ok:
             return False, "SvxLink l\u00e4uft nicht"
         try:
-            if act == "tg":
+            if act in ("tg", "parrot"):
                 if not rd.is_online(st):
                     return False, "Sender ist aus \u2013 erst wieder einschalten"
-                rd.send_tg(v)
+                if act == "parrot":
+                    rd.send_parrot(bool(v), st)
+                else:
+                    rd.send_tg(v)
                 return True, ""
             kept = rd.send_setting("ONLINE" if act == "tx" else "DTMF_RX_LOCK", str(v))
             return True, "" if kept else "Gilt nur bis zum Neustart (Sender.conf)"

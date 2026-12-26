@@ -186,6 +186,10 @@ function svxstatus_ctl_clean($in)
         'say' => $say,
         'tx' => !empty($in['tx']),
         'dtmf_lock' => !empty($in['dtmf_lock']),
+        // null = kein Papagei oder Zustand unbekannt, dann gibt es keinen Knopf
+        'parrot' => is_bool($in['parrot'] ?? null) ? $in['parrot'] : null,
+        'parrot_label' => is_string($in['parrot_label'] ?? null)
+            ? mb_substr(sanitize_text_field($in['parrot_label']), 0, 20) : '',
         'allow' => array_values(array_intersect(array('tg', 'dtmf', 'txoff', 'txon', 'ansage'), $allow)),
         'btn' => $btn,
     );
@@ -254,6 +258,9 @@ function svxstatus_ctl_control(WP_REST_Request $req)
     if ($a === 'tg' && is_int($v) && isset($nrs[$v])) {
         $need = 'tg';
         $text = 'Sprechgruppe ' . $nrs[$v];
+    } elseif ($a === 'parrot' && ($v === 0 || $v === 1) && is_bool($c['parrot'] ?? null)) {
+        $need = 'tg';
+        $text = 'Papagei ' . ($v ? 'ein' : 'aus');
     } elseif ($a === 'dtmf_lock' && ($v === 0 || $v === 1)) {
         $need = 'dtmf';
         $text = $v ? 'DTMF sperren' : 'DTMF freigeben';
@@ -390,7 +397,7 @@ function svxstatus_ctl_admin()
     $pi = is_array($d) && !empty($d['ctl']['allow']);
     ?>
         <h2>Bedienung über die Webseite</h2>
-        <p>Sprechgruppe wählen, DTMF über Funk sperren, Sender aus- und einschalten, Textansagen – nach Anmeldung mit diesem
+        <p>Papagei, Sprechgruppe wählen, DTMF über Funk sperren, Sender aus- und einschalten, Textansagen – nach Anmeldung mit diesem
             Passwort, auf der Statusseite und in der App.</p>
         <p><strong>Passwort:</strong> <?php echo $on ? 'gesetzt, Bedienung ist an' : 'nicht gesetzt, Bedienung ist aus'; ?><br>
             <strong>Pi:</strong> <?php echo $pi ? 'erlaubt die Bedienung' : 'erlaubt die Bedienung nicht (CONTROL=1 in /etc/svxlink/relais-web.conf)'; ?></p>

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # Relais-Display: Statusseite fuer ein Display am Raspberry Pi (SvxLink)
-# DF2TH, Version 1.2
+# DF2TH, Version 1.3
 #
 # Copyright (C) 2026 Thomas Hillen, DF2TH <df2th@darc.de>
 # SPDX-License-Identifier: GPL-2.0-or-later
@@ -84,8 +84,12 @@ DTMF_PTY = "/dev/shm/svxDtmfCtrl"         # = DTMF_CTRL_PTY der Relais-Logik
 COMMAND_PTY = "/dev/shm/svxRepeaterCtrl"  # = COMMAND_PTY der Relais-Logik
 # Merkt "Sender aus" und "DTMF gesperrt" ueber einen Neustart hinweg (wird von SvxLink mitgelesen)
 ONLINE_CONF = "/etc/svxlink/svxlink.d/Sender.conf"
+# Papagei-Knopf ganz links: (Beschriftung, Modulname, DTMF ein), None = kein Knopf.
+# Den Zustand meldet events.d/local/Module.d/20-status-modul.tcl.
+PARROT = None
 CONFIRM_S = 15             # Rueckfrage schliesst nach dieser Zeit von selbst
 PENDING_S = 8              # so lange wird auf die Bestaetigung gewartet
+PARROT_OFF_S = 75          # der Papagei spielt erst zu Ende, bevor er ausgeht
 
 
 def _read_kv(path):
@@ -107,7 +111,7 @@ def load_settings(conf=CONF, rr_conf=RR_CONF):
     """Einstellungen aus den Konfigurationsdateien uebernehmen."""
     global CALLSIGN, QRG_TEXT, LOCATION, RX_TEXT, REFLECTOR, TG_NAMES, ROTATE
     global BRIGHT_ACTIVE, BRIGHT_IDLE, IDLE_AFTER_S, MOWAS_HIGHLIGHT_MIN
-    global BUTTONS, TOUCH, TG_BUTTONS, LOGIC, DTMF_PTY, COMMAND_PTY, SMETER, SMETER_KAL
+    global BUTTONS, TOUCH, TG_BUTTONS, PARROT, LOGIC, DTMF_PTY, COMMAND_PTY, SMETER, SMETER_KAL
     global SHOW_RELAYS, RELAY_NAMES, RELAY_GPIO, RELAY_ACTIVE_LOW, RELAY_MODULE_ID
     c = _read_kv(conf) or {}
 
@@ -165,6 +169,11 @@ def load_settings(conf=CONF, rr_conf=RR_CONF):
             print("%s: TG_BUTTONS '%s' nicht verstanden (Name:Nummer:DTMF)" % (conf, part),
                   flush=True)
     TG_BUTTONS = btn[:4]
+    p = [x.strip() for x in c.get("PARROT", "").split(":")]
+    if len(p) == 3 and p[0] and p[1] and re.match(r"[0-9]+#$", p[2]):
+        PARROT = tuple(p)
+    elif p != [""]:
+        print("%s: PARROT nicht verstanden (Beschriftung:Modulname:DTMF)" % conf, flush=True)
     rr = _read_kv(rr_conf)    # nur GPIOs, Schaltpegel und ID - nie die PIN
     show = c.get("SHOW_RELAYS", "auto").lower()
     SHOW_RELAYS = (rr is not None) if show == "auto" else show in ("1", "ja", "yes")
@@ -551,17 +560,19 @@ def dtmf_locked(st):
     return val(st, "dtmf_lock", "0") == "1"
 
 
+def parrot_on(st):
+    """True = Papagei laeuft, False = aus, None = unbekannt oder kein Knopf."""
+    if not PARROT or "module" not in st:
+        return None
+    return val(st, "module") == PARROT[1]
+
+
 class SwitchError(Exception):
     """Schalten ging nicht; der Text ist fuer die Anzeige gedacht."""
 
 
-def send_tg(tg):
-    """Sprechgruppe ueber das passende Makro waehlen."""
-    for _, nr, dtmf in TG_BUTTONS:
-        if nr == tg:
-            break
-    else:
-        raise SwitchError("Sprechgruppe %s ist nicht vorgesehen" % tg)
+def send_dtmf(dtmf):
+    """DTMF-Folge an SvxLink geben, auch wenn DTMF ueber Funk gesperrt ist."""
     try:
         # Bei gesperrtem DTMF laesst SvxLink nur angekuendigte Folgen durch
         write_pty(COMMAND_PTY, "EVENT dtmf_erlaubt %s\n" % dtmf)
@@ -573,6 +584,34 @@ def send_tg(tg):
     except OSError as e:
         print("DTMF-PTY: %s" % e, flush=True)
         raise SwitchError("SvxLink nicht erreichbar (DTMF_CTRL_PTY)")
+
+
+def send_parrot(on, st):
+    """Papagei ein (1#) oder aus (#). True = Befehl gesendet, False = war schon so."""
+    state = parrot_on(st)
+    if state is None:
+        raise SwitchError("Papagei: keine Meldung von SvxLink (Module.d)")
+    if state == bool(on):
+        return False
+    if on:
+        # Laeuft ein anderes Modul, bekaeme dieses die Ziffer - bei der
+        # Fernschaltung waere "1#" ein Schaltbefehl
+        if val(st, "module") or val(st, "rr_state", "off") in ("pin", "ready"):
+            raise SwitchError("Erst das laufende Modul beenden (#)")
+        send_dtmf(PARROT[2])
+    else:
+        send_dtmf("#")
+    return True
+
+
+def send_tg(tg):
+    """Sprechgruppe ueber das passende Makro waehlen."""
+    for _, nr, dtmf in TG_BUTTONS:
+        if nr == tg:
+            break
+    else:
+        raise SwitchError("Sprechgruppe %s ist nicht vorgesehen" % tg)
+    send_dtmf(dtmf)
 
 
 def remember(tag, value):
@@ -615,10 +654,10 @@ def send_setting(tag, value):
 
 
 class Panel:
-    """Knopfleiste: Sprechgruppe waehlen, DTMF sperren, Sender aus/ein."""
+    """Knopfleiste: Papagei, Sprechgruppe waehlen, DTMF sperren, Sender aus/ein."""
 
     def __init__(self):
-        self.pending = None        # ("tg", nr, seit) oder ("online"/"dtmf_lock", "0"/"1", seit)
+        self.pending = None        # ("tg", nr, seit), ("parrot", True/False, seit) oder ("online"/"dtmf_lock", "0"/"1", seit)
         self.confirm = None        # None oder (Ziel "0"/"1", seit)
         self.msg = ("", 0)         # (Text, sichtbar bis)
 
@@ -631,9 +670,11 @@ class Panel:
 
     @staticmethod
     def buttons():
-        """[(Rechteck, Art, Daten)] - Sprechgruppen, DTMF-Sperre, Sender."""
-        items = [("tg", t) for t in TG_BUTTONS] + [("dtmf", None), ("tx", None)]
-        gap, n = 12, len(items)
+        """[(Rechteck, Art, Daten)] - Papagei, Sprechgruppen, DTMF-Sperre, Sender."""
+        items = [("parrot", PARROT)] if PARROT else []
+        items += [("tg", t) for t in TG_BUTTONS] + [("dtmf", None), ("tx", None)]
+        n = len(items)
+        gap = 12 if n < 6 else 8
         bw = (W - 30 - (n - 1) * gap) / n
         return [((15 + i * (bw + gap), BTN_Y0, 15 + i * (bw + gap) + bw, BTN_Y1), k, v)
                 for i, (k, v) in enumerate(items)]
@@ -664,6 +705,14 @@ class Panel:
             elif now - t > PENDING_S:
                 self.pending = None
                 self.say("Sprechgruppe wurde nicht umgeschaltet", now)
+        elif kind == "parrot":
+            if parrot_on(st) == want:
+                self.pending = None
+            elif want and val(st, "sql", "0") == "1":
+                self.pending = (kind, want, now)
+            elif now - t > (PENDING_S if want else PARROT_OFF_S):
+                self.pending = None
+                self.say("Papagei wurde nicht %sgeschaltet" % ("ein" if want else "aus"), now)
         else:
             if val(st, kind, "1" if kind == "online" else "0") == want:
                 self.pending = None
@@ -695,9 +744,21 @@ class Panel:
                 self.switch("DTMF_RX_LOCK", "0" if dtmf_locked(st) else "1", now)
             elif not is_online(st):
                 self.say("Sender ist aus \u2013 erst wieder einschalten", now)
+            elif kind == "parrot":
+                self.toggle_parrot(st, now)
             else:
                 self.select_tg(data, now)
             return
+
+    def toggle_parrot(self, st, now):
+        want = not parrot_on(st)
+        try:
+            send_parrot(want, st)
+        except SwitchError as e:
+            self.say(str(e), now)
+            return
+        print("Bedienung: Papagei %s" % ("ein" if want else "aus"), flush=True)
+        self.pending = ("parrot", want, now)
 
     def select_tg(self, data, now):
         try:
@@ -730,25 +791,34 @@ class Panel:
                 wait = self.pending and self.pending[:2] == ("tg", data[1])
                 label = data[0]
                 name = TG_NAMES.get(data[1], "")
-                sub = "wird geschaltet \u2026" if wait else name if name != label else \
+                sub = "schaltet \u2026" if wait else name if name != label else \
                     "TG %d" % data[1]
                 fill = BLUE if active else BUTTON
                 fg = TXT if online and svx_ok else DIM
                 if wait:
                     outline = AMBER
+            elif kind == "parrot":
+                on = parrot_on(st)
+                wait = self.pending and self.pending[0] == "parrot"
+                label = data[0]
+                sub = "schaltet \u2026" if wait else \
+                    "ausschalten" if on else "Sprechprobe"
+                fill = GREEN if on else BUTTON
+                outline = AMBER if wait else None
+                fg = TXT if online and svx_ok and on is not None else DIM
             elif kind == "dtmf":
                 wait = self.pending and self.pending[0] == "dtmf_lock"
                 locked = dtmf_locked(st)
                 label = "DTMF aus" if locked else "DTMF"
-                sub = "wird geschaltet \u2026" if wait else \
-                    "freigeben" if locked else "\u00fcber Funk sperren"
+                sub = "schaltet \u2026" if wait else \
+                    "freigeben" if locked else "sperren"
                 fill = (176, 124, 0) if locked else BUTTON
                 outline = AMBER if wait else None
                 fg = TXT if svx_ok else DIM
             else:
                 wait = self.pending and self.pending[0] == "online"
                 label = "Sender aus" if online else "Sender ein"
-                sub = "wird geschaltet \u2026" if wait else \
+                sub = "schaltet \u2026" if wait else \
                     "abschalten" if online else "wieder einschalten"
                 fill = BUTTON if online else GREEN
                 outline = AMBER if wait else RED if online else None
@@ -1112,7 +1182,7 @@ class Backlight:
         if not self.path:
             return
         busy = (val(st, "rpt", "0") == "1" or val(st, "talker") != ""
-                or val(st, "tx", "0") == "1"
+                or val(st, "tx", "0") == "1" or parrot_on(st)
                 or val(st, "rr_state", "off") in ("pin", "ready", "locked"))
         mts = since(st, "mowas")
         if busy or (mts and now - mts < MOWAS_HIGHLIGHT_MIN * 60):

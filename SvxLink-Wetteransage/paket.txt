@@ -1,2 +1,2 @@
-SvxLink-Wetteransage 1.0 - DF2TH
+SvxLink-Wetteransage 1.1 - DF2TH
 Temperatur und Bewoelkung jede Stunde mit der langen Kennung (DWD ueber Bright Sky, Piper).

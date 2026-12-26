@@ -7,6 +7,7 @@
   var KEY = 'svxstatus-ctl-token';
   var POLL = 3000;         // ms zwischen zwei Abfragen, solange angemeldet
   var WAIT = 40;           // s bis zur Meldung "keine Bestaetigung"
+  var WAIT_PARROT = 90;    // der Papagei spielt erst zu Ende, bevor er ausgeht
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -62,6 +63,7 @@
       if (!state || !state.ctl) return false;
       if (wait.a === 'say' || wait.a === 'say_del') return true;
       if (wait.a === 'tg') return state.tg === wait.v;
+      if (wait.a === 'parrot') return state.ctl.parrot === (wait.v === 1);
       return (wait.a === 'tx' ? state.ctl.tx : state.ctl.dtmf_lock) === (wait.v === 1);
     }
 
@@ -78,7 +80,7 @@
         say(res.msg || 'Ausgeführt.');
         if (wait.done) wait.done();
         wait = null;
-      } else if (Date.now() / 1000 - wait.t > WAIT) {
+      } else if (Date.now() / 1000 - wait.t > (wait.a === 'parrot' ? WAIT_PARROT : WAIT)) {
         say(res ? 'Übergeben, aber noch nicht bestätigt. Bitte die Anzeige prüfen.'
                 : 'Keine Bestätigung vom Relais.', true);
         wait = null;
@@ -295,6 +297,10 @@
       var dis = !up || !!wait;
       var has = function (w) { return c.allow.indexOf(w) >= 0; };
       var grid = el('div', 'svxstatus-ctl-grid');
+      if (has('tg') && typeof c.parrot === 'boolean') grid.appendChild(button(
+        c.parrot_label || 'Papagei', c.parrot ? 'ausschalten' : 'Sprechprobe',
+        c.parrot ? 'svxstatus-ctl-go' : '', dis || !c.tx,
+        function () { run('parrot', c.parrot ? 0 : 1); }));
       if (has('tg')) c.btn.forEach(function (b) {
         var act = state.tg === b.nr;
         grid.appendChild(button(b.label, act ? 'gewählt' : 'wählen',
